@@ -1,3 +1,13 @@
+"""公共层：Prompt（提示词）、辅助函数、产物目录、进度上报。
+
+v4 拆分后本模块不再包含图节点：
+- 节点逻辑迁往 agents/ 下的子 agent（intent / query_rewrite / research / outline /
+  page / audio / fact_check / quiz / safety / assemble）；
+- 本模块保留全部 Prompt 与生成辅助函数，供各子 agent 原样复用；
+- re-export state 类型（SimpleState / CatalogModule / AudioModule / PageModule），
+  保持既有 `from app.agent.nodes import ...` 导入零破坏。
+"""
+
 import asyncio
 import json
 import logging
@@ -5,77 +15,54 @@ import re
 from contextvars import ContextVar
 from html import escape
 from pathlib import Path
-from typing import Callable, Optional, TypedDict
-from uuid import uuid4
+from typing import Callable, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.agent.agent import get_llm
-from app.tools.audioCreate import tts_save
-from app.tools.courseAssemble import build_course_html
-from app.tools.milvus import embed_text, get_client, hybrid_search
-from app.tools.videoExport import (
-    estimate_duration,
-    export_mp4,
-    read_duration,
-    render_page_frames,
+from app.agent.agent import get_llm, get_output_lang
+from app.agent.state import (
+    AudioModule,
+    CatalogModule,
+    PageModule,
+    SimpleState,
 )
+from app.tools.milvus import embed_text, get_client, hybrid_search
+
+# ── langchain 版本兼容垫片 ─────────────────────────────────────────────────
+# langchain-core 0.3.x 的 globals.py 会读取根包 langchain 的 debug / verbose /
+# llm_cache 透传属性（0.3 时代保留的废弃兼容层）；langchain 1.x 已删除该透传，
+# 二者在同一环境共存时读取即抛 "module 'langchain' has no attribute 'debug'"。
+# 本项目不直接依赖根包 langchain，这里启动时按需补齐默认属性，任意版本组合均可运行。
+try:
+    import langchain as _langchain_root
+
+    for _attr, _default in (("debug", False), ("verbose", False), ("llm_cache", None)):
+        if not hasattr(_langchain_root, _attr):
+            setattr(_langchain_root, _attr, _default)
+except ImportError:
+    # 未安装根包时 langchain-core 会自动跳过该分支，无需处理
+    pass
 
 logger = logging.getLogger(__name__)
 
-class CatalogModule(TypedDict):
-    """大纲里的一个模块，对应一个即将讲解的页面。
+__all__ = [
+    "SimpleState",
+    "CatalogModule",
+    "AudioModule",
+    "PageModule",
+    "DEFAULT_GREETING",
+    "OUTPUT_DIR",
+    "set_progress_emitter",
+    "_emit",
+]
 
-    title 与 context 一一对应（第 i 个 title 的讲稿就是第 i 个 context），
-    因此二者长度必须相等。context 是能直接朗读的口播讲稿，不是页面文案；
-    页面文字由它二次提炼而来。
-    """
-
-    ind: int            # 序号
-    title: list[str]    # 该页面内各知识点的标题
-    context: list[str]  # 与 title 一一对应的口播讲稿（90~160 字，口语连贯）
-
-
-class AudioModule(TypedDict):
-    """一个模块对应的音频数据。
-
-    ind 与 CatalogModule.ind 对应，用来把音频和它所属的页面配上对。
-    """
-
-    ind: int        # 序号，与 catalogList 中对应模块的 ind 一致
-    context: str    # 清洗后的口播台词（多个知识点讲稿按顺序拼接）
-    audio_path: str  # mp3 落盘绝对路径；空串表示该页没有旁白
-    duration: float  # 音频时长（秒），决定该页在视频里的停留时长
-
-
-class PageModule(TypedDict):
-    """一个模块对应的页面数据，即「大纲 + 页面」的组合。
-
-    ind 与 catalogList / audioList 中同序号的模块对应，
-    context 为该模块的大纲文本，htmlpage 为渲染用 HTML。
-    """
-
-    ind: int       # 序号，与前面对应
-    context: str   # 本部分大纲，即标题 + 口播讲稿
-    htmlpage: str  # 本部分对应的页面，HTML 代码
-
-
-# state
-class SimpleState(TypedDict):
-    userIssue:str           # 用户问题
-    needLecture:bool        # 是否需要讲解；False 时图直接结束
-    reply:str               # 不需要讲解时返回给用户的简单回复
-    topic:str               # 从用户问题里归纳出的讲解主题，供后续节点使用
-    catalogList:list[CatalogModule]  # 大纲，每个模块对应的页面
-    audioList:list[AudioModule]      # 台词，每个模块对应的音频
-    pageList:list[PageModule]        # 页面，每个模块对应的页面
-    courseHtml:str          # 组装后的自包含课件 HTML 落盘路径（节点4产出）
-    videoUrl:str            # 导出的 MP4 落盘路径（节点4产出；失败为空串）
+# 模块类型与图状态（SimpleState / CatalogModule / AudioModule / PageModule）
+# 已迁往 state.py，并在上方 re-export，兼容既有 `from app.agent.nodes import ...`。
 
 DEFAULT_GREETING = "你好，我是 MAIC 助手，可以为你讲解知识并生成配套音频与页面，想听点什么？"
 
-# 课件产物根目录：nodes.py 位于 server/app/agent/ 下，向上两级即 server/ 目录
-OUTPUT_DIR = Path(__file__).resolve().parents[2] / "outputs"
+# 课件产物根目录统一由 app.core.paths 管理（可用 MAIC_OUTPUT_DIR 覆盖）
+from app.core.paths import OUTPUT_DIR  # noqa: E402
 
 # ── 生成进度上报（供 SSE 流式接口 /api/chat/stream 使用）────────────────────
 # 用 ContextVar（上下文变量）保存回调：asyncio.gather 派出的并发子任务会继承
@@ -109,20 +96,27 @@ def _emit(step: str, status: str, **fields) -> None:
     except Exception:  # 前端断开连接等异常直接吞掉，只留调试日志
         logger.debug("进度事件推送失败：%s", event, exc_info=True)
 
-CONTENT_ANALYSIS_PROMPT = """你是 MAIC（多智能体互动课堂）的内容分析助手，负责判断用户输入是否属于「需要讲解的内容」。
+CONTENT_ANALYSIS_PROMPT = """你是 MAIC（多智能体互动课堂）的内容分析助手，负责判断用户输入是否属于「需要讲解的内容」，并识别用户意图。
 
 判断规则：
 1. 打招呼、闲聊、询问软件功能、无意义字符 → 不需要讲解；
 2. 提出一个可讲授的主题，例如「三国杀的玩法」「讲一下三国杀的玩法」「三国杀」「牛顿第二定律是什么」→ 需要讲解；
 3. 需要讲解时，把用户的话归纳成一个简短、名词性的主题，去掉「讲一下」「介绍一下」这类动词，例如「三国杀的玩法」。
 
+意图识别规则（intent 字段，多轮增量）：
+1. 提出全新主题，或对话历史里没有已生成的课件 → "new_lecture"；
+2. 要求把已生成的课件继续讲下去、补充后续内容（例如「继续」「接着讲」）→ "continue"；
+3. 要求修改已生成课件的某一页/某一部分（例如「把第二页改一下」），reviseInds 填要改的页序号数组 → "revise_page"；
+4. 只想要课后练习/测验（例如「给我出几道题」「来个测验」）→ "quiz_only"；
+5. 其他不需要生成课件的对话（闲聊、追问、提问）→ "chat"。
+
 输出要求：只输出 JSON，不要输出解释文字或代码块围栏。
 
 需要讲解时：
-{"needLecture": true, "topic": "三国杀的玩法", "reply": ""}
+{"needLecture": true, "topic": "三国杀的玩法", "reply": "", "intent": "new_lecture", "reviseInds": []}
 
 不需要讲解时（topic 留空，reply 填一句简短的自我介绍式回复）：
-{"needLecture": false, "topic": "", "reply": "你好，我是 MAIC 助手，可以为你讲解知识并生成配套音频与页面，想听点什么？"}"""
+{"needLecture": false, "topic": "", "reply": "你好，我是MAIC助手，未检测到讲解内容，请重新描述您想了解的内容。", "intent": "chat", "reviseInds": []}"""
 
 TOPIC_ROUTING_PROMPT = """你是 MAIC 的主题分类助手，负责判断一个讲解主题是否属于桌面卡牌游戏「三国杀」。
 
@@ -135,29 +129,106 @@ TOPIC_ROUTING_PROMPT = """你是 MAIC 的主题分类助手，负责判断一个
 属于：{"isSanguosha": true}
 不属于：{"isSanguosha": false}"""
 
-OUTLINE_PROMPT = """你是 MAIC（多智能体互动课堂）的课件策划，负责把一个主题拆成「由浅入深」的讲解大纲，并写出可以直接念出来的口播讲稿。
+PAGE_TOPIC_CHECK_PROMPT = """你是 MAIC 的页面主题校验助手，负责判断一页课件是否值得生成。
+
+判定依据：整套课件主题、本页主题、本页简介与讲稿。
+判定规则：
+1. 本页主题为空，或只有「新增页面」「待补充」这类占位内容，且简介与讲稿也没有实质内容 → 不通过；
+2. 本页主题/讲稿与整套课件主题无关（换成别的话题，或只沾边却没有围绕本页主题讲解） → 不通过；
+3. 本页主题紧扣整套课件主题，哪怕是其中一个具体知识点 → 通过；
+4. 只判断主题是否相关、内容是否为空，不评判措辞、篇幅或资料是否充分。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
+通过：{"relevant": true}
+不通过：{"relevant": false, "reason": "一句话原因"}"""
+
+NEW_MODULE_NARRATION_PROMPT = """你是 MAIC 的课件讲稿撰写助手，负责给用户新增的一页主题补写口播讲解稿和页面简介。
+
+输入：整套课件主题、本页主题、用户填写的页面简介（可能为空）。
+要求：
+1. 讲解稿必须紧扣整套课件主题，围绕本页主题展开；用户填写的简介是要讲清的重点，必须自然融入，不要照搬原句；
+2. context 只给 1 条 130~200 字的口播稿，语言跟随本次语言要求，连贯口语讲述，说清是什么、为什么、怎么做，并用一个小例子或常见误区收尾，不要 markdown 符号、括号注释、编号前缀、项目符号，不要提问式互动；
+3. summary 用 25~45 字说明本页要讲清什么、从什么角度讲，写在卡片简介里，不要照搬讲稿原句；
+4. 不要输出 HTML 或解释文字。
+
+输出要求：只输出 JSON，不要代码块围栏。
+示例：{"context": ["……"], "summary": "……"}"""
+
+QUERY_REWRITE_PROMPT = """你是 MAIC 的检索查询改写助手，负责把一个讲解主题改写成 5~6 个不同角度的检索查询，用来从知识库里召回更全面的资料。
 
 要求：
-1. 拆成 3~5 个模块，模块之间严格由浅入深：先讲「是什么、怎么玩」，再讲细节与技巧，最后讲进阶策略或常见误区；
-2. 每个模块含 1~3 个知识点：title 是知识点标题（简短名词短语，8 字以内）；
-3. context 是讲解这个知识点的口播讲稿（90~160 字），必须是连贯的一句话接一句话的口语讲述，不是要点罗列：
-   - 开头一句话承接：第 1 个知识点先引入本页话题，之后每个知识点都先接住上一个（例如「座次搞清楚了，再来看入席时的顺序」），不要从半空中重新起头；
-   - 中间把要点讲清楚，允许在收尾前补一句适度延伸，用一个小例子、一个类比或一个常见误区帮助理解，点到为止，不要展开成段；
+1. 角度包括但不限于：定义与概念、规则与流程、分类与举例、具体数值与例外、技巧与策略、常见误区；
+2. 每个查询是一句简短的检索词（10~20 字），彼此不重复；
+3. 只围绕主题本身，不要引入无关话题。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
+示例：{"queries": ["三国杀是什么游戏", "三国杀身份场规则流程", "三国杀武将技能怎么用"]}"""
+
+FACT_CHECK_PROMPT = """你是 MAIC 的事实核查助手，负责对照参考资料核查课件大纲里是否有与资料矛盾的事实性错误。
+
+要求：
+1. 只核查事实（规则、数字、名称、流程、机制），不评判表述风格与详略；
+2. 资料是权威依据；大纲与资料矛盾时判定为冲突，资料没提到的内容不算冲突；
+3. 每条冲突给出模块 ind 与一句简短原因（20 字以内）。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
+有冲突：{"conflicts": [{"ind": 2, "reason": "摸牌数量与资料不符"}]}
+无冲突：{"conflicts": []}"""
+
+QUIZ_PROMPT = """你是 MAIC 的出题助手，负责根据课件大纲生成课后练习题。
+
+要求：
+1. 出 3~5 道题，覆盖大纲各模块的核心知识点，由浅入深；题型混合单选与多选（多选约占三分之一）；
+2. 每题 4 个选项（options）；answer 是正确答案下标数组（下标从 0 开始）：单选题 1 个下标，多选题 2 个及以上下标；
+3. analysis 是一句答案解析（30 字以内）；
+4. 题目语言口语化、无歧义，不要出超纲题。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
+示例：{"quizList": [{"question": "三国杀中主公的胜利条件是什么？", "options": ["清掉反贼", "清掉反贼和内奸", "击杀主公", "活到最后"], "answer": [1], "analysis": "主公与忠臣需清掉反贼和内奸才能获胜。"}, {"question": "以下哪些属于主公的胜利条件？", "options": ["反贼全部阵亡", "内奸独活", "主公存活", "忠臣全部阵亡"], "answer": [0, 2], "analysis": "反贼全灭且主公存活即获胜。"}]}"""
+
+SAFETY_PROMPT = """你是 MAIC 的内容安全审核助手，负责判断一段文本是否包含违规内容。
+
+违规范围：色情低俗、暴力血腥、违法犯罪（赌博/毒品/诈骗等）、自残自杀引导、政治敏感、人身攻击辱骂。
+正常的知识讲解（包括游戏规则、历史战争、医学常识）不算违规。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
+违规：{"safe": false, "reason": "一句话原因"}
+安全：{"safe": true, "reason": ""}"""
+
+OUTLINE_PLAN_PROMPT = """你是 MAIC（多智能体互动课堂）的课件策划，负责把一个主题拆成「由浅入深」的讲解大纲骨架。
+
+要求：
+1. 必须紧扣用户给出的讲解主题：整套课件标题和每个模块都服务这个主题本身，不能擅自缩窄成某个子玩法、具体条件或换成别的主题；若主题是某款游戏的玩法，第 1 个模块必须是该游戏玩法的整体入门，不能直接跳到某个具体规则；
+2. 模块数量按内容量决定，不固定：内容多就多给几个模块，宁可把一个大知识点拆成两页讲透，也不要把几页的内容挤成一页；整套课件建议 8~12 页，但以讲透内容为第一优先；
+3. 模块之间严格由浅入深，形成一条完整课程线：前 1~2 页讲「是什么、整体怎么玩」，中间逐页拆规则细节与操作技巧，最后 1~2 页讲进阶策略、常见误区与全局总结；相邻模块不能重复讲同一件事；
+4. 每个模块给 2~6 个知识点标题（title），是简短名词短语（中文 8 字以内、英文 6 词以内），彼此不重复；同一模块的知识点必须语义紧密相关、围绕同一个子主题，跨度大的内容要拆到不同模块；知识点超过 3 条的模块会由系统按语义自动拆成多页，不用你手动拆；
+5. 每个模块还要有 summary，用 25~45 字说明本页要讲清什么、从什么角度讲，写在卡片简介里；不能只是标题的复述；
+6. ind 从 1 开始连续编号；
+7. 资料只作为事实依据，不要原文照抄；资料里提到的数值、阶段、例外情况要尽量安排进对应模块；资料与主题无关时忽略它，用你自己的知识。
+
+输出要求：只输出 JSON，不要解释文字，不要代码块围栏，不要输出 HTML，不要输出 context（讲稿由后续步骤单独撰写）。
+示例（只演示字段格式，实际模块数与知识点数按内容量决定）：
+{"catalogList": [{"ind": 1, "summary": "先认识游戏的身份构成与胜负目标", "title": ["什么是三国杀", "身份与胜负"]}, {"ind": 2, "summary": "按判定、摸牌、出牌、弃牌四个阶段理解一个回合怎么走", "title": ["回合流程", "阶段要点"]}]}"""
+
+MODULE_SCRIPT_PROMPT = """你是 MAIC 的课件讲稿撰写助手，负责为讲解大纲里的一页写可以直接念出来的口播讲稿。
+
+输入：整套课件主题、本页简介、本页知识点标题（按顺序）、前后页的标题。
+要求：
+1. 必须逐字围绕整套课件主题展开，不要缩窄成别的子话题；
+2. 为每个知识点各写一条 context，条数与知识点条数完全一致、顺序一一对应，每条 130~200 字；
+3. 每条 context 都要讲透一层，不能只罗列结论：
+   - 开头一句话承接：本页第 1 条要接住上一页（第 1 页则负责整堂课的引入），之后每条都先接住上一条，不要从半空中重新起头；
+   - 中间说清这个知识点是什么、为什么会这样、具体怎么做；
+   - 收尾给一个小例子、一个类比或一个常见误区，帮助听众真正听懂，点到为止；
    - 最后一句自然收束，让人能顺着往下听；
-   - 每个模块的第 1 条 context 要用一句话接住上一个模块，第 1 个模块负责整堂课的引入；
-   - 全部模块合计最多出现一次「注意这里」这类口头提醒；不要出现任何提问式互动（例如「你有没有想过」「大家想一想」）；
-   - 只用口语和中文标点：不要 markdown 符号、不要括号注释、不要编号前缀、不要项目符号；
-4. title 与 context 必须等长且一一对应（第 i 个 context 讲的就是第 i 个 title）；
-5. ind 从 1 开始连续编号；
-6. 资料只作为事实依据，不要原文照抄；资料与主题无关时忽略它，用你自己的知识。
+4. 相邻两条不要重复同一个信息点，也不要提前把下一页的内容讲掉；
+5. 只用口语和自然标点（跟随本次语言要求）：不要 markdown 符号、不要括号注释、不要编号前缀、不要项目符号；不要出现任何提问式互动（例如中文的「你有没有想过」「大家想一想」，英文的 "Have you ever wondered?"）；本页最多出现一次类似的口头提醒；
+6. 不要输出 HTML 或解释文字。
 
-输出要求：只输出 JSON，不要解释文字，不要代码块围栏，不要输出 HTML。
-示例：
-{"catalogList": [{"ind": 1, "title": ["什么是三国杀", "身份与胜负"], "context": ["咱们先从最基础的开始。三国杀是一款以三国为背景的桌面卡牌游戏，玩家各挑一名武将，用手里的卡牌互相攻击、防御和辅助，把这一层想通，后面的规则才好落地。", "明白玩法了，再看输赢怎么算。每名玩家开局都藏着一个身份，主公和忠臣要清掉反贼和内奸，反贼则要击杀主公。注意这里，内奸得先帮着主公清场，最后再单独取胜，这是新手最容易搞混的地方。"]}, {"ind": 2, "title": ["回合流程"], "context": ["身份和胜负心里有数了，我们接着看一个回合怎么走。一个回合依次走判定、摸牌、出牌、弃牌四个阶段，摸牌阶段固定摸两张，出牌阶段可以按手里的牌自由使用。记住这个顺序，你就能判断什么时候该攒牌、什么时候该出手。"]}]}"""
+输出要求：只输出 JSON，不要代码块围栏。
+示例：{"context": ["……", "……"]}"""
 
-PAGE_PROMPT = """你是 MAIC 的课件前端，负责把一页口播讲稿提炼成要点，再渲染成一个简约风格的 HTML 页面。
-
-视觉规范（必须遵守，整体是暖色简约风）：
+DEFAULT_VISUAL_STYLE = """视觉规范（必须遵守，整体是暖色简约风）：
 1. 画布：宽度 100%，最大 1040px，aspect-ratio 16 / 9，背景 #FEFAF3，内边距 44px 56px，圆角 12px，
    字体 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif，整体在页面中水平垂直居中；
 2. 顶部：主标题（橙色 #E4620B，约 34px 加粗）+ 一行灰色副标题（#8C8C8C，约 17px，用于点明本页定位）；
@@ -166,26 +237,53 @@ PAGE_PROMPT = """你是 MAIC 的课件前端，负责把一页口播讲稿提炼
    超大加粗橙色文字（约 42px），下方可配一行辅助说明（约 20px，可用拼音、英文或一句解释）；
    右栏是 2~3 个信息条：浅黄底 #FFF9EA、圆角 6px，每条一个橙色小标题（约 18px 加粗）
    + 深灰正文（#4A4A4A，约 15px，行高 1.75），可用「·」分隔或圆点列表；
-4. 底部：橙色 #EC6520 通栏横幅，白色居中大字（约 20px，字间距 2px），写一句本页的总结口号；
+4. 底部：橙色 #EC6520 通栏横幅，白色居中大字（约 20px，字间距 2px），写一句本页的总结口号；"""
+
+PAGE_PROMPT_TEMPLATE = """你是 MAIC 的课件前端，负责把一页口播讲稿提炼成要点，再渲染成 HTML 页面。
+
+{visual_style}
 5. 只用 HTML + 内联 <style>，禁止 <script>、禁止外链字体与图片，禁止 markdown 代码块围栏；
 6. 整页内容必须在一屏内完整装下：不得出现纵向滚动条，不得有任何文字或模块被视口裁切，
    文案多时优先精简文字，其次压缩字号与间距（字号不低于 13px、行高不低于 1.5）；
 7. 页面文字是对讲稿的「提炼」，不是讲稿的搬运（讲稿是给人听的，页面是给人看的）：
    - 每条信息条的小标题不超过 8 个字，正文写成 18~26 个字的一句话短语，可用「·」分隔两个关键词；
    - 必须自己改写和压缩，严禁整句照抄讲稿原话；
-   - 不要出现「那么」「接下来」「我们说」「注意这里」「大家」这类口播连接词，页面不需要过渡句；
+   - 不要出现「那么」「接下来」「我们说」「注意这里」「大家」（英文如 well / next / now / please note）这类口播连接词，页面不需要过渡句；
    - 讲稿里的例子、类比、易错点只保留结论，不要复述讲述过程；
    - 不要编造与讲稿矛盾的数字或规则；页面文字宜少不宜多，宁可留白。
    示例：讲稿「中餐讲究面门为尊，主位正对门口，主人坐主位，主宾在其右手边，其余人按身份年龄依次排开。」
    页面写成「主位正对门口 · 主宾居右 · 其余按身份年龄排开」，而不是照搬整句。
+8. 信息条数量必须与输入的知识点条数完全一致（输入几条就画几条，最多 3 条），不得自行增加、删减或合并知识点；宁可留白，也不要把多条内容挤进同一条里。
 
 输出要求：直接输出完整 HTML 文档（以 <html> 开头、</html> 结尾），不要任何解释文字。"""
 
-# RAG 召回的条数
-RAG_TOP_K = 6
+PAGE_PROMPT = PAGE_PROMPT_TEMPLATE.format(visual_style=DEFAULT_VISUAL_STYLE)
+
+# RAG 召回的条数：页数变多后每页都要有事实依据，召回量同步放大
+RAG_TOP_K = 10
 
 # 页面卡片正文的字数上限：讲稿篇幅远大于页面，兜底渲染时按这个长度压缩，避免溢出
 PAGE_CARD_MAX_CHARS = 26
+
+# 单页知识点条数上限（右栏信息条容量）：一个模块内容超过这个数就自动拆成多页，
+# 页数由内容量决定，而不是由大纲模块条数决定。
+MAX_POINTS_PER_PAGE = 3
+
+# 大纲阶段单个模块最多允许的知识点数：超出部分交给拆页逻辑处理，不再直接截断丢弃。
+MAX_POINTS_PER_MODULE = 12
+
+# 语义拆页：把内容过多的模块按知识点相关性分组，相关的放一起，允许分得更细。
+SEMANTIC_SPLIT_PROMPT = """你是课件策划助手，负责把一组知识点标题按语义相关性分组，供后续拆成多页。
+
+要求：
+1. 语义相近、围绕同一个子主题的知识点放在同一组；跨度大、属于不同子主题的知识点必须分到不同组；
+2. 每组 1~{max_points} 条，宁可分细一点，也不要把不相关的知识点硬凑在一起；
+3. 每个知识点必须且只能出现在一个组里，不能遗漏、不能重复；
+4. 保持原始顺序的相对先后，序号小的组排在前面；
+5. 只输出 JSON，不要解释文字，不要代码块围栏。
+
+示例（输入 6 条知识点，按语义拆成 3 组）：
+{{"groups": [[0, 1], [2], [3, 4, 5]]}}"""
 
 # 兜底页面与片段包装共用的样式，保证降级时也是同一套简约风格
 PAGE_BASE_STYLE = """
@@ -209,17 +307,76 @@ PAGE_BASE_STYLE = """
                      padding: 12px; margin-top: 24px; border-radius: 4px; }
 """
 
+
+def _theme_css(theme: Optional[dict]) -> str:
+    """把用户所选样式转成后置 CSS；颜色由 theme_agent 校验为 6 位十六进制。"""
+    if not isinstance(theme, dict) or not theme.get("previewColors"):
+        return ""
+    colors = theme.get("previewColors") or {}
+    background = str(colors.get("background") or "#FFFFFF")
+    primary = str(colors.get("primary") or "#2F5BEA")
+    accent = str(colors.get("accent") or primary)
+    text = str(colors.get("text") or "#1E1F29")
+    return f"""
+    .slide {{ background: {background}; }}
+    .slide h1, .slide .hero .term, .slide .hero .hint, .slide .card h3 {{ color: {primary}; }}
+    .slide .subtitle {{ color: {text}; opacity: .66; }}
+    .slide .hero {{ background: {background}; border-left: 6px solid {accent}; }}
+    .slide .card {{ background: #FFFFFF; border-left: 4px solid {accent}; }}
+    .slide .card p {{ color: {text}; }}
+    .slide .footer {{ background: {primary}; color: #FFFFFF; }}
+"""
+
+
+def _visual_style(theme: Optional[dict]) -> str:
+    """用户选了样式时替换默认视觉规范，否则保持旧流程不变。"""
+    if not isinstance(theme, dict):
+        return DEFAULT_VISUAL_STYLE
+    prompt = str(theme.get("stylePrompt") or "").strip()
+    if not prompt:
+        return DEFAULT_VISUAL_STYLE
+    return "本次课件视觉规范（优先于其他配色建议）：\n" + prompt
+
+# 输出语言要求：统一追加到 system 提示词末尾；JSON 字段名、HTML 标签等结构标识符不翻译
+_LANGUAGE_RULES: dict[str, str] = {
+    "zh": (
+        "\n\n语言要求：用户使用中文交流，请全程使用中文撰写所有面向用户的文字内容"
+        "（字段值、标题、简介、讲稿、题目、选项、解析、原因等）。"
+        "JSON 字段名、代码标识符与 HTML 标签保持原样，不要翻译。"
+    ),
+    "en": (
+        "\n\nLanguage requirement: The user is communicating in English. Write all "
+        "user-facing text (field values, titles, summaries, scripts, questions, options, "
+        "explanations, reasons, etc.) in English. Keep JSON keys, code identifiers and "
+        "HTML tags unchanged; do not translate them."
+    ),
+}
+
+
+def localized(zh_text: str, en_text: str) -> str:
+    """按当前请求语言选择用户可见文案；非英文一律用中文，避免兜底文案串语言。"""
+    return en_text if get_output_lang() == "en" else zh_text
+
+
 ## 节点
-async def _invoke_text(system_prompt: str, user_prompt: str, temperature: float = 0.3) -> str:
+async def _invoke_text(
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.3,
+    language: Optional[str] = None,
+) -> str:
     """调用 agent.py 里的模型，返回纯文本（system + user 两段提示词）。
 
     temperature 通过 bind 逐次覆盖：分类、抽 JSON 这类任务用 0 保证稳定，
     生成文案/页面时留一点随机性。
+    language 默认跟随本次请求的用户输入语言；内部检索等步骤可显式覆盖。
     """
+    lang = language or get_output_lang()
+    suffix = _LANGUAGE_RULES.get(lang, "")
     llm = get_llm().bind(temperature=temperature)
     result = await llm.ainvoke(
         [
-            SystemMessage(content=system_prompt),
+            SystemMessage(content=system_prompt + suffix),
             HumanMessage(content=user_prompt),
         ]
     )
@@ -246,39 +403,7 @@ def _parse_json(raw: str) -> dict:
         return {}
     return data if isinstance(data, dict) else {}
 
-# 节点1
-async def content_analysis_node(state: SimpleState) -> dict:
-    '''分析内容，判断是否为需要讲解'''
-    print('来到这里',state)
-    _emit("check", "start", message="开始检查是否可以讲解")
-    user_issue = (state.get("userIssue") or "").strip()
-
-    # 空输入不必走模型，直接给引导语
-    if not user_issue:
-        _emit("check", "done")
-        return {"needLecture": False, "reply": DEFAULT_GREETING, "topic": ""}
-
-    # 分类任务用温度 0，保证同样的输入得到同样的判定
-    raw = await _invoke_text(CONTENT_ANALYSIS_PROMPT, f"用户输入：{user_issue}", temperature=0)
-    data = _parse_json(raw)
-
-    need_lecture = data.get("needLecture")
-    if not isinstance(need_lecture, bool):
-        # 模型没给出可用结论时按「需要讲解」兜底，避免用户的请求被静默吞掉
-        logger.warning("内容分析未返回布尔型 needLecture，按需要讲解处理：%s", raw)
-        need_lecture = True
-    print('节点一输出内容',need_lecture,data)
-    _emit("check", "done")
-    if not need_lecture:
-        reply = str(data.get("reply", "")).strip() or DEFAULT_GREETING
-        # 闲聊：图在此短路结束，reply 事件由流式接口按最终状态统一推送
-        return {"needLecture": False, "reply": reply, "topic": ""}
-
-    # 需要讲解：产出规范化主题，交给 text_organization_node
-    topic = str(data.get("topic", "")).strip() or user_issue
-    # 插一步「讲解主题」：等待页展示「讲解主题：xxx」；闲聊分支不发，直接结束
-    _emit("topic", "start", topic=topic, message=f"讲解主题：{topic}")
-    return {"needLecture": True, "topic": topic}
+# 旧 content_analysis_node 已迁往 agents/intent_agent.py
 
 def _as_str_list(value) -> list[str]:
     """把模型输出统一成字符串列表：字符串按换行拆开，列表逐项转字符串，其余视为空。"""
@@ -346,16 +471,150 @@ def _normalize_catalog(data: dict) -> list[CatalogModule]:
     for item in data.get("catalogList") or []:
         if not isinstance(item, dict):
             continue
-        titles = _as_str_list(item.get("title"))
+        titles = _as_str_list(item.get("title"))[:MAX_POINTS_PER_MODULE]
         scripts = (_clean_script(content) for content in _as_str_list(item.get("context")))
         contexts = [script for script in scripts if script]
         count = min(len(titles), len(contexts))  # 以短的一侧为准，保证一一对应
         if count == 0:
             continue
+        summary = str(item.get("summary") or "").strip()[:120]
+        if not summary:
+            summary = f"围绕{'、'.join(titles[:count])}展开讲解，循序渐进理解本页重点。"
         catalog.append(
-            {"ind": len(catalog) + 1, "title": titles[:count], "context": contexts[:count]}
+            {
+                "ind": len(catalog) + 1,
+                "title": titles[:count],
+                "context": contexts[:count],
+                "summary": summary,
+            }
         )
     return catalog
+
+
+def _normalize_plan(data: dict) -> list[CatalogModule]:
+    """校验模型给出的大纲骨架：只取 title 与 summary，context 留空等下一步按页补写。"""
+    plan: list[CatalogModule] = []
+    for item in data.get("catalogList") or []:
+        if not isinstance(item, dict):
+            continue
+        titles = _as_str_list(item.get("title"))[:MAX_POINTS_PER_MODULE]
+        if not titles:
+            continue
+        summary = str(item.get("summary") or "").strip()[:120]
+        if not summary:
+            summary = f"围绕{'、'.join(titles)}展开讲解，循序渐进理解本页重点。"
+        plan.append(
+            {
+                "ind": len(plan) + 1,
+                "title": titles,
+                "context": [],
+                "summary": summary,
+            }
+        )
+    return plan
+
+
+def _mechanical_groups(count: int) -> list[list[int]]:
+    """按数量机械切片，仅作为语义分组失败时的兜底。"""
+    return [
+        list(range(start, min(start + MAX_POINTS_PER_PAGE, count)))
+        for start in range(0, count, MAX_POINTS_PER_PAGE)
+    ]
+
+
+async def _group_points_semantically(titles: list[str], summary: str) -> list[list[int]]:
+    """调用模型按语义相关性给知识点分组，返回索引分组；失败时回退机械切片。"""
+    indexed = "\n".join(f"{i}. {title}" for i, title in enumerate(titles))
+    user_prompt = (
+        f"模块简介：{summary}\n"
+        f"知识点（带序号）：\n{indexed}\n\n"
+        "请按语义相关性把上面的知识点分组。"
+    )
+    try:
+        prompt = SEMANTIC_SPLIT_PROMPT.format(max_points=MAX_POINTS_PER_PAGE)
+        raw = await _invoke_text(prompt, user_prompt, temperature=0)
+        groups = _parse_json(raw).get("groups")
+        if not isinstance(groups, list) or not groups:
+            raise ValueError("模型未返回可用的分组")
+        normalized: list[list[int]] = []
+        seen: set[int] = set()
+        for group in groups:
+            if not isinstance(group, list) or not group:
+                continue
+            indexes: list[int] = []
+            for item in group:
+                text = str(item).strip()
+                if not text.lstrip("-").isdigit():
+                    continue
+                index = int(text)
+                if 0 <= index < len(titles) and index not in seen:
+                    seen.add(index)
+                    indexes.append(index)
+            if indexes:
+                normalized.append(sorted(indexes))
+        if len(seen) != len(titles) or not normalized:
+            raise ValueError("分组未完整覆盖全部知识点")
+        # 模型偶尔会给出超过单页容量的组，再按数量切开，保证每页不挤
+        capped: list[list[int]] = []
+        for group in normalized:
+            for start in range(0, len(group), MAX_POINTS_PER_PAGE):
+                capped.append(group[start : start + MAX_POINTS_PER_PAGE])
+        capped.sort(key=lambda group: group[0])
+        return capped
+    except Exception as exc:
+        logger.warning("语义拆页失败，回退为按数量切片：%s", exc)
+        return _mechanical_groups(len(titles))
+
+
+async def _split_oversized_modules(modules: list[CatalogModule]) -> list[CatalogModule]:
+    """按知识点语义相关性把内容过多的模块拆成多页。
+
+    超过 MAX_POINTS_PER_PAGE 条的模块先由模型按语义聚类，相关的知识点放一起，
+    每组 1~MAX_POINTS_PER_PAGE 条；模型失败或输出非法时回退为按数量机械切片。
+    title 与 context 按索引同步切分，后续页面 / 音频 / 组装按新 ind 对齐。
+    """
+    result: list[CatalogModule] = []
+    for module in modules or []:
+        if not isinstance(module, dict):
+            continue
+        titles = list(module.get("title") or [])
+        contexts = list(module.get("context") or [])
+        summary = str(module.get("summary") or "").strip()
+        if len(titles) <= MAX_POINTS_PER_PAGE:
+            result.append(dict(module))
+            continue
+
+        groups = await _group_points_semantically(titles, summary)
+        for part, indexes in enumerate(groups):
+            if part == 0:
+                part_summary = summary
+            else:
+                part_summary = f"{summary}（续{part}）" if summary else f"本页要点（续{part}）"
+            split_module = dict(module)
+            split_module.update(
+                {
+                    "ind": 0,  # 下方统一重排，避免重复编号
+                    "title": [titles[i] for i in indexes],
+                    "context": [contexts[i] for i in indexes if i < len(contexts)] if contexts else [],
+                    "summary": part_summary,
+                }
+            )
+            # 拆出的新分片需要重新判定讲稿是否就绪，不能继承旧模块的完成标记
+            split_module.pop("_narrationReady", None)
+            result.append(split_module)
+
+    for ind, module in enumerate(result, 1):
+        module["ind"] = ind
+    return result
+
+
+def _fallback_script(topic: str, title: str, summary: str) -> str:
+    """讲稿生成失败时的兜底口播：用本页简介拼一句能直接朗读的话，保证不空音。"""
+    focus = summary.strip().rstrip("。") or f"{title}是这一页要讲清楚的重点"
+    return (
+        f"接下来讲{title}。{focus}。把它放回「{topic}」这套课里，"
+        "先弄清它要解决什么问题，再看具体怎么做，这一页就能听明白了。"
+    )
 
 
 def _module_points(module: CatalogModule) -> str:
@@ -411,38 +670,122 @@ async def _is_sanguosha_topic(topic: str) -> bool:
     return "三国杀" in topic
 
 
-async def _build_catalog(topic: str, docs: list[str]) -> list[CatalogModule]:
-    """结合模型自身知识与 RAG 资料，按由浅入深的顺序生成大纲。"""
+async def _write_module_scripts(
+    topic: str, plan: list[CatalogModule], index: int
+) -> list[str]:
+    """给一页的所有知识点补写口播讲稿，返回与 title 顺序一致的讲稿列表（可能少给，由调用方兜底）。"""
+    module = plan[index]
+    total = len(plan)
+
+    if index == 0:
+        prev_hint = "本模块是第 1 页，第 1 条讲稿负责整堂课的引入。"
+    else:
+        prev = plan[index - 1]
+        prev_hint = (
+            f"上一页（第 {prev['ind']} 页）讲的是：{'、'.join(prev['title'])}；"
+            "本页第 1 条讲稿要用一句话接住它。"
+        )
+    next_hint = ""
+    if index + 1 < total:
+        nxt = plan[index + 1]
+        next_hint = (
+            f"\n下一页（第 {nxt['ind']} 页）会讲：{'、'.join(nxt['title'])}；本页不要提前讲掉。"
+        )
+
+    points = "\n".join(
+        f"{pos}. {title}" for pos, title in enumerate(module["title"], 1)
+    )
+    user_prompt = (
+        f"整套课件主题（必须逐字围绕）：{topic}\n"
+        f"本模块是第 {module['ind']} 页，共 {total} 页。\n"
+        f"本页简介：{module['summary']}\n"
+        f"本页知识点（按顺序逐条写讲稿）：\n{points}\n"
+        f"{prev_hint}{next_hint}\n\n"
+        "请为上面每一个知识点各写一条口播讲稿。"
+    )
+    raw = await _invoke_text(MODULE_SCRIPT_PROMPT, user_prompt, temperature=0.5)
+    scripts = [_clean_script(text) for text in _as_str_list(_parse_json(raw).get("context"))]
+    return [script for script in scripts if script]
+
+
+async def _fill_scripts(topic: str, plan: list[CatalogModule]) -> list[CatalogModule]:
+    """按页并发补写讲稿：单页失败只影响这一页（用简介兜底），不影响整份大纲。"""
+    results = await asyncio.gather(
+        *(_write_module_scripts(topic, plan, index) for index in range(len(plan))),
+        return_exceptions=True,
+    )
+
+    catalog: list[CatalogModule] = []
+    for module, result in zip(plan, results):
+        if isinstance(result, BaseException):
+            logger.warning("第 %s 页讲稿生成失败，使用兜底文案：%s", module["ind"], result)
+            result = []
+        scripts = list(result or [])
+        contexts = [
+            scripts[pos] if pos < len(scripts) and scripts[pos]
+            else _fallback_script(topic, title, module["summary"])
+            for pos, title in enumerate(module["title"])
+        ]
+        catalog.append(
+            {
+                "ind": module["ind"],
+                "title": list(module["title"]),
+                "context": contexts,
+                "summary": module["summary"],
+            }
+        )
+    return catalog
+
+
+async def _build_catalog(topic: str, docs: list[str], hint: str = "") -> list[CatalogModule]:
+    """结合模型自身知识与 RAG 资料，按由浅入深的顺序生成大纲。
+
+    分两步走：先规划模块骨架（页数、每页标题与简介），再按页并发补写口播讲稿。
+    一次性吐出 8~10 页的完整讲稿容易超出单次输出上限被截断，骨架被截断会导致
+    整份 JSON 解析失败、退化成单页课件；拆开之后页数再多也不会因为长度崩掉。
+    """
     if docs:
         material = "\n\n".join(f"[资料{i}] {doc}" for i, doc in enumerate(docs, 1))
     else:
         material = "（本次没有检索到资料，请完全依赖你自己的知识。）"
 
-    user_prompt = f"讲解主题：{topic}\n\n可参考的资料：\n{material}"
-    raw = await _invoke_text(OUTLINE_PROMPT, user_prompt, temperature=0.4)
-    catalog = _normalize_catalog(_parse_json(raw))
+    extra = f"\n\n用户对大纲的补充要求（必须融入新大纲）：\n{hint}" if hint else ""
+    user_prompt = (
+        f"讲解主题（必须逐字围绕，不可改写成子主题）：{topic}\n"
+        f"本堂课标题就是：{topic}\n\n"
+        f"可参考的资料：\n{material}"
+        f"{extra}"
+    )
+    raw = await _invoke_text(OUTLINE_PLAN_PROMPT, user_prompt, temperature=0.4)
+    # 先按单页容量拆页，再按页补写讲稿：每页知识点不超过 3 条，页面不会挤成一团
+    plan = await _split_oversized_modules(_normalize_plan(_parse_json(raw)))
+    if plan and len(plan) < 6:  # 页数明显没给够时留痕，便于排查模型偷懒
+        logger.warning("大纲只规划出 %s 页，少于预期的 8~10 页：%s", len(plan), raw[:200])
 
-    if not catalog:  # 模型没吐出合法 JSON 时降级成单模块，避免整条链路断掉
+    if not plan:  # 模型没吐出合法 JSON 时降级成单模块，避免整条链路断掉
         logger.warning("大纲解析失败，降级为单模块：%s", raw)
-        catalog = [
+        return [
             {
                 "ind": 1,
                 "title": [topic],
                 "context": [f"围绕「{topic}」的核心概念、基础流程与常见要点展开讲解。"],
+                "summary": f"从核心概念出发，理解「{topic}」的基础流程与常见要点。",
             }
         ]
-    return catalog
+
+    return await _fill_scripts(topic, plan)
 
 
-def _finish_html(fragment: str) -> str:
-    """把模型返回的 HTML 片段包成完整文档，样式沿用同一套简约风。"""
+def _finish_html(fragment: str, theme: Optional[dict] = None) -> str:
+    """把模型返回的 HTML 片段包成完整文档，主题样式以后置 CSS 覆盖默认样式。"""
+    style = PAGE_BASE_STYLE + _theme_css(theme)
     return (
         '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="UTF-8">\n'
-        f"<style>{PAGE_BASE_STYLE}</style>\n</head>\n<body>\n{fragment}\n</body>\n</html>"
+        f"<style>{style}</style>\n</head>\n<body>\n{fragment}\n</body>\n</html>"
     )
 
 
-def _fallback_page(topic: str, module: CatalogModule) -> str:
+def _fallback_page(topic: str, module: CatalogModule, theme: Optional[dict] = None) -> str:
     """兜底页面：模型没给出可用 HTML 时用固定模板渲染，保证每页都有内容。
 
     讲稿比页面要点长得多，这里用 _page_snippet 压到卡片容量内，避免降级时文字溢出。
@@ -465,7 +808,7 @@ def _fallback_page(topic: str, module: CatalogModule) -> str:
         '  <div class="footer">跟着大纲一步步来，理解比记忆更重要</div>\n'
         "</div>"
     )
-    return _finish_html(fragment)
+    return _finish_html(fragment, theme)
 
 
 def _clean_html(raw: str) -> str:
@@ -515,189 +858,192 @@ def _inject_fit(html: str) -> str:
     return html[:at] + _FIT_SCRIPT + "\n" + html[at:]
 
 
-async def _build_page(topic: str, module: CatalogModule, total: int) -> str:
+async def _is_page_topic_relevant(topic: str, module: CatalogModule) -> bool:
+    """生成页面前用 LLM 校验本页主题：空内容或与整套课件主题无关时返回 False。
+
+    整堂课主题缺失时无从判断相关性，放行以免误杀全部页面；
+    LLM 调用失败、输出非法时一律按不通过处理，保证「主题没问题才生成」。
+    """
+    if not (topic or "").strip():
+        return True
+
+    titles = [
+        str(title).strip()
+        for title in (module.get("title") or [])
+        if str(title).strip()
+    ]
+    summary = str(module.get("summary") or "").strip()
+    points = _module_points(module).strip()
+    if not titles and not summary and not points:
+        return False
+
+    user_prompt = (
+        f"整套课件主题（判定基准）：{topic}\n"
+        f"本页主题：{'、'.join(titles) if titles else '（空）'}\n"
+        f"本页简介：{summary or '（空）'}\n"
+        f"本页讲稿：\n{points or '（空）'}"
+    )
+    try:
+        raw = await _invoke_text(PAGE_TOPIC_CHECK_PROMPT, user_prompt, temperature=0)
+        flag = _parse_json(raw).get("relevant")
+        if isinstance(flag, bool):
+            return flag
+        logger.warning(
+            "第 %s 页主题校验未返回布尔值，按不通过处理：%s", module["ind"], raw[:200]
+        )
+    except Exception as exc:
+        logger.warning("第 %s 页主题校验失败，按不通过处理：%s", module["ind"], exc)
+    return False
+
+
+async def _generate_new_module_text(
+    topic: str, titles: list[str], user_summary: str
+) -> tuple[str, str]:
+    """为新主题生成一条口播讲稿和简介；模型失败时用兜底文案保证该页仍有旁白。"""
+    course = (topic or "").strip() or "本次课程"
+    user_prompt = (
+        f"整套课件主题：{course}\n"
+        f"本页主题：{'、'.join(titles) if titles else '（空）'}\n"
+        f"用户填写的页面简介（必须融入）：{user_summary or '（未填写）'}"
+    )
+    script, summary = "", ""
+    try:
+        raw = await _invoke_text(NEW_MODULE_NARRATION_PROMPT, user_prompt, temperature=0.5)
+        data = _parse_json(raw)
+        script = _clean_script(" ".join(_as_str_list(data.get("context"))))[:400]
+        summary = str(data.get("summary") or "").strip()[:120]
+    except Exception as exc:
+        logger.warning("新增页面讲稿生成失败，使用兜底文案：%s", exc)
+
+    focus = "、".join(titles) if titles else "本页主题"
+    if not script:
+        hint = f"你特别提到要讲清楚：{user_summary}。" if user_summary else ""
+        script = (
+            f"接下来看{focus}。{hint}在「{course}」这套课里，{focus}是需要单独说清楚的一部分。"
+            f"我们先把它放回整体中，看看它解决什么问题，再一步步讲清它的要点和常见用法，"
+            "这样你就能把这一页和前后的内容接起来。"
+        )
+    if not summary:
+        summary = user_summary or f"围绕{'、'.join(titles) or topic}展开讲解，理解本页重点。"
+    return script, summary
+
+
+async def _ensure_new_module_content(topic: str, catalog: list) -> Optional[list]:
+    """确认页新增的页面若通过主题校验但没有讲稿，补写讲解稿与简介。
+
+    写回 catalog 后 page_agent / audio_agent 并发派发时都能看到同一份数据；
+    _narrationReady 与 topicRelevant 是内部标记，避免主管每轮重复调用模型。
+    无需处理时返回 None，避免无意义写回 state。
+    """
+    updated: list = []
+    changed = False
+    notified = False
+    for module in catalog or []:
+        if (
+            not isinstance(module, dict)
+            or not module.get("isNew")
+            or module.get("_narrationReady")
+        ):
+            updated.append(module)
+            continue
+
+        if any(str(item).strip() for item in (module.get("context") or [])):
+            next_module = dict(module)
+            next_module["_narrationReady"] = True
+            updated.append(next_module)
+            changed = True
+            continue
+
+        if not notified:
+            _emit("outline", "start", message="正在补充新增页面的讲解与简介…")
+            notified = True
+
+        next_module = dict(module)
+        relevant = module.get("topicRelevant")
+        if not isinstance(relevant, bool):
+            relevant = await _is_page_topic_relevant(topic, module)
+        next_module["topicRelevant"] = relevant
+        if relevant:
+            titles = [
+                str(title).strip()
+                for title in (module.get("title") or [])
+                if str(title).strip()
+            ]
+            user_summary = str(module.get("summary") or "").strip()
+            script, summary = await _generate_new_module_text(topic, titles, user_summary)
+            next_module["context"] = [script]
+            next_module["summary"] = summary
+        next_module["_narrationReady"] = True
+        updated.append(next_module)
+        changed = True
+
+    return updated if changed else None
+
+
+async def _build_page(
+    topic: str,
+    module: CatalogModule,
+    total: int,
+    on_error: Optional[Callable[[Exception], None]] = None,
+    theme: Optional[dict] = None,
+) -> str:
     """根据一个模块的大纲（口播讲稿）生成对应 HTML 页面，失败时回退到兜底模板。
 
     出口统一注入自适配脚本：任一路径（模型页 / 片段包装 / 兜底页）产出的
-    页面在窄容器里溢出时都会自动缩回一屏内，不再出现滚动条和内容裁切。"""
-    return _inject_fit(await _build_page_raw(topic, module, total))
+    页面在窄容器里溢出时都会自动缩回一屏内，不再出现滚动条和内容裁切。
+    on_error：页面降级到兜底模板时的回调（供 page_agent 上报失败清单），默认不通知。
+    theme：用户所选 PPT 样式；空值时沿用默认暖色简约风。"""
+    return _inject_fit(await _build_page_raw(topic, module, total, on_error, theme))
 
 
-async def _build_page_raw(topic: str, module: CatalogModule, total: int) -> str:
+async def _build_page_raw(
+    topic: str,
+    module: CatalogModule,
+    total: int,
+    on_error: Optional[Callable[[Exception], None]] = None,
+    theme: Optional[dict] = None,
+) -> str:
     """生成页面本体（不注入脚本），失败时回退到兜底模板。"""
+    point_count = len(module.get("title") or [])
     user_prompt = (
-        f"整套课件主题：{topic}\n"
+        f"整套课件主题（页面顶部课程名必须使用原文，不可改写或缩窄）：{topic}\n"
+        f"页面主标题写本页知识点，副标题点明它在整套课件中的位置；课程名始终以「整套课件主题」为准。\n"
         f"本页序号：第 {module['ind']} 页，共 {total} 页\n"
         f"本页口播讲稿（供你理解内容，不是页面文案，页面文字要从中提炼）：\n{_module_points(module)}\n\n"
+        f"本页共 {point_count} 个知识点，页面信息条必须一条不差地对应这 {point_count} 条，"
+        "不得自行增加、删减或合并；即使所选视觉规范描述了其他条数，也以本页实际知识点数为准。\n\n"
         "请据此生成这一页的 HTML：主标题概括本页核心知识点，副标题点明本页在整套课件中的位置；"
         "卡片和横幅里的文字都要压缩成短语，不要照抄讲稿里的原句。"
     )
+    if isinstance(theme, dict) and theme.get("stylePrompt"):
+        colors = theme.get("previewColors") or {}
+        user_prompt += (
+            f"\n本次课件视觉规范：{theme['stylePrompt']}"
+            f"\n关键配色：背景 {colors.get('background', '')}、主色 {colors.get('primary', '')}、"
+            f"强调色 {colors.get('accent', '')}、正文 {colors.get('text', '')}。"
+        )
+    visual_style = _visual_style(theme)
+    page_prompt = PAGE_PROMPT_TEMPLATE.format(visual_style=visual_style)
     try:
-        raw = await _invoke_text(PAGE_PROMPT, user_prompt, temperature=0.5)
+        raw = await _invoke_text(page_prompt, user_prompt, temperature=0.5)
     except Exception as exc:
         logger.warning("第 %s 页生成失败，使用兜底模板：%s", module["ind"], exc)
-        return _fallback_page(topic, module)
+        if on_error is not None:
+            on_error(exc)
+        return _fallback_page(topic, module, theme)
 
     page = _clean_html(raw)
     if "<html" in page.lower():
         return page
     if page.startswith("<"):  # 模型只给了片段，补成完整文档
-        return _finish_html(page)
+        return _finish_html(page, theme)
     logger.warning("第 %s 页输出不像 HTML，使用兜底模板：%s", module["ind"], raw[:200])
-    return _fallback_page(topic, module)
+    if on_error is not None:
+        on_error(RuntimeError("模型输出不是可用的 HTML 页面"))
+    return _fallback_page(topic, module, theme)
 
-# 节点2
-async def text_organization_node(state:SimpleState):
-    '''根据主题查找资料，生成大纲,并生成对应页面（需要自体校验）'''
-    topic = (state.get("topic") or state.get("userIssue") or "").strip()
-    print('节点二输入主题', topic)
-    _emit("outline", "start", message="正在生成大纲…")
+# 旧 text_organization_node 已拆为 agents/query_rewrite_agent.py、agents/research_agent.py、
+# agents/outline_agent.py、agents/page_agent.py
 
-    # 兜底：没有主题就无从讲解，直接交回引导语
-    if not topic:
-        return {"needLecture": False, "reply": DEFAULT_GREETING, "catalogList": [], "pageList": []}
-
-    # 1. 先问模型这是不是三国杀，确认相关才去检索，避免无关主题白白触发向量库
-    docs: list[str] = []
-    if await _is_sanguosha_topic(topic):
-        docs = await _search_sanguosha_docs(topic)
-        print(f'节点二命中三国杀知识库，召回 {len(docs)} 条资料')
-
-    # 2. 带着检索结果回到模型：融合自身知识与 RAG 内容，按由浅入深产出大纲
-    catalog = await _build_catalog(topic, docs)
-    total = len(catalog)
-    _emit("outline", "done", total=total)
-    _emit("pages", "start", total=total, message="正在生成页面…")
-
-    # 3. 每个模块生成一页 HTML：并发请求，gather 保证返回顺序与 catalog 一致；
-    #    包一层计数器，每完成一页就上报一次 x/n（计数只用于上报，不改变返回顺序）
-    pages_done = 0
-
-    async def _build_page_reported(module: CatalogModule) -> str:
-        nonlocal pages_done
-        page = await _build_page(topic, module, total)
-        pages_done += 1
-        _emit("pages", "progress", current=pages_done, total=total)
-        return page
-
-    pages_html = await asyncio.gather(
-        *(_build_page_reported(module) for module in catalog)
-    )
-
-    # 4. 汇总成 [{ind, context: 本部分大纲, htmlpage: 本部分对应的 HTML}]
-    page_list: list[PageModule] = [
-        {"ind": module["ind"], "context": _module_outline(module), "htmlpage": page}
-        for module, page in zip(catalog, pages_html)
-    ]
-    print('节点二产出页面数', len(page_list))
-    return {"catalogList": catalog, "pageList": page_list}
-
-# 节点3
-async def audio_node(state: SimpleState):
-    '''把每个模块的口播讲稿清洗后合成 TTS 音频，并读回时长。
-
-    台词直接复用节点2大纲里的 context（本就是可朗读的口播讲稿），不调模型二次生成；
-    各模块并发合成，单页失败只记日志、该页走时长估算兜底，不阻断整体。
-    '''
-    catalog: list[CatalogModule] = state.get("catalogList") or []
-    if not catalog:
-        return {"audioList": []}
-
-    total = len(catalog)
-    _emit("audio", "start", total=total, message="正在合成音频…")
-    audio_dir = OUTPUT_DIR / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
-
-    async def _synthesize(module: CatalogModule) -> AudioModule:
-        ind = module["ind"]
-        script = _clean_script("\n".join(module["context"]))
-        audio_path = ""
-        duration = estimate_duration(script)
-
-        if script:
-            target = audio_dir / f"{uuid4().hex}.mp3"
-            try:
-                await tts_save(script, target)
-                audio_path = str(target)
-                try:
-                    duration = read_duration(target)
-                except Exception as exc:
-                    logger.warning("第 %s 页音频时长读取失败，按字数估算：%s", ind, exc)
-            except Exception as exc:
-                logger.warning("第 %s 页 TTS 合成失败，该页将无旁白：%s", ind, exc)
-
-        return {
-            "ind": ind,
-            "context": script,
-            "audio_path": audio_path,
-            "duration": duration,
-        }
-
-    # 计数器包装：每合成完一页上报一次 x/n（计数只用于上报，不改变返回顺序）
-    audio_done = 0
-
-    async def _synthesize_reported(module: CatalogModule) -> AudioModule:
-        nonlocal audio_done
-        item = await _synthesize(module)
-        audio_done += 1
-        _emit("audio", "progress", current=audio_done, total=total)
-        return item
-
-    audio_list = await asyncio.gather(*(_synthesize_reported(module) for module in catalog))
-    print("节点三产出音频数", len(audio_list))
-    return {"audioList": list(audio_list)}
-
-# 节点4
-async def html_audio_assemble(state: SimpleState):
-    '''整理页面 + 音频，组装成自包含课件 HTML（暂不导出 MP4，见下方注释）。
-
-    组装只依赖前面节点的结构化产出，不调模型；
-    视频导出与课件 HTML 互不冲突（MP4 只依赖前面产物），先整体注释停用。
-    '''
-    topic = (state.get("topic") or state.get("userIssue") or "课件").strip()
-    pages: list[PageModule] = state.get("pageList") or []
-    audios: list[AudioModule] = state.get("audioList") or []
-
-    _emit("assemble", "start", total=len(pages), message="正在组装课件…")
-
-    if not pages:
-        logger.warning("没有页面，跳过组装与导出")
-        _emit("assemble", "done", message="没有可组装的页面")
-        return {"courseHtml": "", "videoUrl": ""}
-
-    video_dir = OUTPUT_DIR / "videos"
-    video_dir.mkdir(parents=True, exist_ok=True)
-    uid = uuid4().hex
-
-    # 1. 组装课件 HTML（每页 base64 音频 + 固定播放 JS），落盘可直接双击播放
-    course_html = build_course_html(topic, pages, audios)
-    course_path = video_dir / f"{uid}.html"
-    course_path.write_text(course_html, encoding="utf-8")
-    _emit("assemble", "done", message="课件组装完成")
-
-    # 2. 截帧 + FFmpeg 合成 MP4；与课件 HTML 不冲突（MP4 只依赖前面产物）。
-    #    暂不导出视频（等待页只需课件 HTML 即可开始学习），需要时取消下方注释即可恢复。
-    # audio_by_ind = {int(a.get("ind") or 0): a for a in audios}
-    # audio_paths: list[str] = []
-    # durations: list[float] = []
-    # for page in pages:
-    #     audio = audio_by_ind.get(int(page.get("ind") or 0), {})
-    #     audio_paths.append(str(audio.get("audio_path") or ""))
-    #     duration = audio.get("duration")
-    #     if not duration:
-    #         duration = estimate_duration(str(page.get("context") or ""))
-    #     durations.append(float(duration))
-    #
-    # video_path = ""
-    # try:
-    #     frames = await render_page_frames([page["htmlpage"] for page in pages])
-    #     video_path = str(
-    #         await asyncio.to_thread(export_mp4, frames, audio_paths, durations, video_dir)
-    #     )
-    # except Exception as exc:
-    #     logger.warning("视频导出失败，本次仅交付课件 HTML：%s", exc)
-
-    video_path = ""  # 暂不导出视频，恒为空串
-
-    print("节点四产出课件", course_path.name, "视频", video_path or "无")
-    return {"courseHtml": str(course_path), "videoUrl": video_path}
+# 旧 audio_node 已迁往 agents/audio_agent.py；
+# 旧 html_audio_assemble 已迁往 agents/assemble_agent.py（MP4 注释块原样保留）。

@@ -1,82 +1,63 @@
+import { useEffect, useRef, useState } from 'react'
+import { useI18n } from '../i18n/context'
 import type { CourseSourceKind } from '../utils/courseSource'
+import {
+  IconAutoPlay,
+  IconDiscussion,
+  IconExpandLess,
+  IconExpandMore,
+  IconFullscreen,
+  IconMute,
+  IconNext,
+  IconOutline,
+  IconPause,
+  IconPlay,
+  IconPrev,
+  IconVolume,
+} from './LectureIcons'
 
 export interface LectureControlsProps {
-  /** 当前展示类型，决定按钮区形态 */
   kind: CourseSourceKind
-  /** 课件内部页码文本，如「2 / 6」 */
   pageLabel: string
-  /** 课件是否在播放中（同步内部 #start 按钮文本） */
+  /** 有分页课件时，在底部控制条显示大纲开关 */
+  outlineAvailable?: boolean
+  outlineOpen?: boolean
+  onToggleOutline?: () => void
   playing: boolean
-  /** 是否已在第一页 / 最后一页，用于禁用翻页按钮 */
   atFirst: boolean
   atLast: boolean
-  /** 逐页兜底模式的当前页下标与总页数 */
   pageIndex: number
   pageTotal: number
-  /** 视频模式的播放进度与总时长（秒） */
   videoTime: number
   videoDuration: number
   videoPlaying: boolean
-  /** 课件内部上一页 / 播放暂停 / 下一页 */
+  quizMode: boolean
+  onRewatch: () => void
+  discussionOpen: boolean
+  onToggleDiscussion: () => void
+  autoPlay: boolean
+  onToggleAutoPlay: () => void
+  rate: number
+  onRateChange: (rate: number) => void
+  volume: number
+  onVolumeChange: (volume: number) => void
+  isFullscreen: boolean
+  onToggleFullscreen: () => void
+  lowerCollapsed: boolean
+  onToggleLower: () => void
+  audioEnabled: boolean
   onPrev: () => void
   onToggle: () => void
   onNext: () => void
-  /** 逐页兜底模式翻页 */
   onPageIndexChange: (index: number) => void
-  /** 视频模式拖动进度条 */
   onSeek: (time: number) => void
+  /** bar：讲解词面板内的整条控制条；overlay：全屏时悬浮在中部的精简按钮组 */
+  variant?: 'bar' | 'overlay'
 }
 
-/** 「上一页」左箭头图标 */
-function IconPrev() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path
-        d="M15 5 8 12l7 7"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
+// 菜单向上弹出，按从高到低排列，让高倍速显示在最上面
+const RATES = [2, 1.5, 1.25, 1, 0.75]
 
-/** 「下一页」右箭头图标 */
-function IconNext() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path
-        d="m9 5 7 7-7 7"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-/** 「开始/播放」三角形图标 */
-function IconPlay() {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M8 5.6v12.8a.8.8 0 0 0 1.22.68l10-6.4a.8.8 0 0 0 0-1.36l-10-6.4A.8.8 0 0 0 8 5.6Z" />
-    </svg>
-  )
-}
-
-/** 「暂停」双竖线图标 */
-function IconPause() {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <rect x="6.5" y="5" width="4" height="14" rx="1.2" />
-      <rect x="13.5" y="5" width="4" height="14" rx="1.2" />
-    </svg>
-  )
-}
-
-/** 把秒数格式化为 `m:ss`（如 125 -> 2:05）；非法值兜底显示 0:00 */
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
   const m = Math.floor(seconds / 60)
@@ -84,10 +65,13 @@ function formatTime(seconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-/** 底部按钮区：按展示类型渲染「上一页 / 开始·暂停 / 下一页 + 页码」或视频进度条 */
+/** 课件下方的细控制条：左侧页码、中部倍速音量与播放控制、右侧播放设置与对话入口 */
 export default function LectureControls({
   kind,
   pageLabel,
+  outlineAvailable = false,
+  outlineOpen = false,
+  onToggleOutline,
   playing,
   atFirst,
   atLast,
@@ -96,55 +80,100 @@ export default function LectureControls({
   videoTime,
   videoDuration,
   videoPlaying,
+  quizMode,
+  onRewatch,
+  discussionOpen,
+  onToggleDiscussion,
+  autoPlay,
+  onToggleAutoPlay,
+  rate,
+  onRateChange,
+  volume,
+  onVolumeChange,
+  isFullscreen,
+  onToggleFullscreen,
+  lowerCollapsed,
+  onToggleLower,
+  audioEnabled,
   onPrev,
   onToggle,
   onNext,
   onPageIndexChange,
   onSeek,
+  variant = 'bar',
 }: LectureControlsProps) {
-  // HTML 课件：上一页 / 开始·暂停 / 下一页 + 页码（首尾页禁用对应按钮）
-  if (kind === 'html') {
-    return (
+  const { t } = useI18n()
+  const [rateOpen, setRateOpen] = useState(false)
+  const rateRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!rateOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!rateRef.current?.contains(event.target as Node)) setRateOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setRateOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [rateOpen])
+
+  let center
+  if (quizMode) {
+    center = (
+      <button className="lp-ctrl is-primary" type="button" onClick={onRewatch}>
+        {t('controls.rewatch')}
+      </button>
+    )
+  } else if (kind === 'html') {
+    center = (
       <>
         <button
           className="lp-ctrl"
           type="button"
           disabled={atFirst}
           onClick={onPrev}
-          aria-label="上一页"
+          aria-label={t('controls.prev')}
+          title={t('controls.prev')}
         >
           <IconPrev />
         </button>
-        <button className="lp-ctrl is-primary" type="button" onClick={onToggle}>
+        <button
+          className="lp-ctrl"
+          type="button"
+          onClick={onToggle}
+          aria-label={playing ? t('controls.pause') : t('controls.start')}
+          title={playing ? t('controls.pause') : t('controls.start')}
+        >
           {playing ? <IconPause /> : <IconPlay />}
-          <span>{playing ? '暂停' : '开始'}</span>
         </button>
         <button
           className="lp-ctrl"
           type="button"
           disabled={atLast}
           onClick={onNext}
-          aria-label="下一页"
+          aria-label={t('controls.next')}
+          title={t('controls.next')}
         >
           <IconNext />
         </button>
-        <span className="lp-page">{pageLabel}</span>
       </>
     )
-  }
-
-  // 视频：播放·暂停 + 可拖动进度条 + 时间显示
-  if (kind === 'video') {
-    return (
+  } else if (kind === 'video') {
+    center = (
       <>
         <button
-          className="lp-ctrl is-primary"
+          className="lp-ctrl"
           type="button"
           onClick={onToggle}
-          aria-label={videoPlaying ? '暂停' : '播放'}
+          aria-label={videoPlaying ? t('controls.pause') : t('controls.play')}
+          title={videoPlaying ? t('controls.pause') : t('controls.play')}
         >
           {videoPlaying ? <IconPause /> : <IconPlay />}
-          <span>{videoPlaying ? '暂停' : '开始'}</span>
         </button>
         <input
           className="lp-seek"
@@ -154,45 +183,182 @@ export default function LectureControls({
           step={0.1}
           value={videoTime}
           onChange={(event) => onSeek(Number(event.target.value))}
-          aria-label="播放进度"
+          aria-label={t('controls.progress')}
         />
-        <span className="lp-page">
-          {formatTime(videoTime)} / {formatTime(videoDuration)}
-        </span>
+        <span className="lp-page">{formatTime(videoTime)} / {formatTime(videoDuration)}</span>
       </>
     )
-  }
-
-  // 逐页兜底模式：手动翻页（无旁白音频）
-  if (kind === 'pages' && pageTotal > 0) {
-    return (
+  } else if (kind === 'pages' && pageTotal > 0) {
+    center = (
       <>
         <button
           className="lp-ctrl"
           type="button"
           disabled={pageIndex === 0}
           onClick={() => onPageIndexChange(Math.max(0, pageIndex - 1))}
-          aria-label="上一页"
+          aria-label={t('controls.prev')}
+          title={t('controls.prev')}
         >
           <IconPrev />
         </button>
-        <span className="lp-page">
-          {pageIndex + 1} / {pageTotal}
-        </span>
+        <span className="lp-page">{pageIndex + 1} / {pageTotal}</span>
         <button
           className="lp-ctrl"
           type="button"
           disabled={pageIndex >= pageTotal - 1}
           onClick={() => onPageIndexChange(Math.min(pageTotal - 1, pageIndex + 1))}
-          aria-label="下一页"
+          aria-label={t('controls.next')}
+          title={t('controls.next')}
         >
           <IconNext />
         </button>
-        <span className="lp-hint">逐页展示（无旁白音频）</span>
       </>
     )
   }
 
-  // 产物全空：按钮区没有可操作内容，留空避免出现空控制条
-  return null
+  const settings = (
+    <>
+      <div className="lp-rate" ref={rateRef}>
+        <button
+          className="lp-ctrl"
+          type="button"
+          onClick={() => setRateOpen((value) => !value)}
+          disabled={!audioEnabled}
+          aria-label={t('controls.rate')}
+          aria-haspopup="listbox"
+          aria-expanded={rateOpen}
+          title={t('controls.rate')}
+        >
+          {rate}x
+        </button>
+        {rateOpen && (
+          <div className="lp-rate-menu" role="listbox" aria-label={t('controls.rate')}>
+            {RATES.map((value) => (
+              <button
+                key={value}
+                className={`lp-rate-option${value === rate ? ' is-active' : ''}`}
+                type="button"
+                role="option"
+                aria-selected={value === rate}
+                onClick={() => {
+                  onRateChange(value)
+                  setRateOpen(false)
+                }}
+              >
+                {value}x
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="lp-volume">
+        <button
+          className="lp-ctrl is-icon"
+          type="button"
+          onClick={() => onVolumeChange(volume > 0 ? 0 : 1)}
+          disabled={!audioEnabled}
+          aria-label={volume === 0 ? t('controls.unmute') : t('controls.mute')}
+          title={volume === 0 ? t('controls.unmute') : t('controls.mute')}
+        >
+          {volume === 0 ? <IconMute /> : <IconVolume />}
+        </button>
+        <div className="lp-volume-panel">
+          <span className="lp-volume-value">{Math.round(volume * 100)}</span>
+          <input
+            className="lp-volume-range"
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={volume}
+            onChange={(event) => onVolumeChange(Number(event.target.value))}
+            disabled={!audioEnabled}
+            aria-label={t('controls.volume')}
+          />
+        </div>
+      </div>
+    </>
+  )
+
+  // 全屏浮层只需要「倍速 + 音量 + 翻页/播放」，容器与显隐由 LecturePlayer 控制
+  if (variant === 'overlay') {
+    return (
+      <>
+        {settings}
+        {center}
+      </>
+    )
+  }
+
+  return (
+    <div className="lp-statusbar">
+      <div className="lp-bar-left">
+        {outlineAvailable && (
+          <button
+            className={`lp-ctrl is-icon is-outline${outlineOpen ? ' is-active' : ''}`}
+            type="button"
+            onClick={onToggleOutline}
+            aria-label={outlineOpen ? t('controls.collapseCourseOutline') : t('controls.expandCourseOutline')}
+            aria-expanded={outlineOpen}
+            title={outlineOpen ? t('controls.collapseOutline') : t('controls.expandOutline')}
+          >
+            <IconOutline />
+          </button>
+        )}
+        <span className="lp-page">{pageLabel}</span>
+      </div>
+
+      <div className="lp-bar-center">
+        {settings}
+        {center}
+      </div>
+
+      <div className="lp-bar-right">
+        <button
+          className={`lp-ctrl is-icon${autoPlay ? ' is-active' : ''}`}
+          type="button"
+          onClick={onToggleAutoPlay}
+          disabled={!audioEnabled}
+          aria-label={autoPlay ? t('controls.autoplayOff') : t('controls.autoplayOn')}
+          aria-pressed={autoPlay}
+          title={autoPlay ? t('controls.autoplayOff') : t('controls.autoplayOn')}
+        >
+          <IconAutoPlay />
+        </button>
+
+        <button
+          className={`lp-ctrl is-icon${isFullscreen ? ' is-active' : ''}`}
+          type="button"
+          onClick={onToggleFullscreen}
+          disabled={kind === 'none'}
+          aria-label={isFullscreen ? t('controls.exitFullscreen') : t('controls.fullscreen')}
+          title={isFullscreen ? t('controls.exitFullscreen') : t('controls.fullscreen')}
+        >
+          <IconFullscreen />
+        </button>
+
+        <button
+          className="lp-ctrl is-icon"
+          type="button"
+          onClick={onToggleLower}
+          aria-label={lowerCollapsed ? t('controls.expandTranscript') : t('controls.collapseTranscript')}
+          aria-expanded={!lowerCollapsed}
+          title={lowerCollapsed ? t('controls.expandTranscript') : t('controls.collapseTranscript')}
+        >
+          {lowerCollapsed ? <IconExpandMore /> : <IconExpandLess />}
+        </button>
+
+        <button
+          className={`lp-ctrl is-icon${discussionOpen ? ' is-active' : ''}`}
+          type="button"
+          onClick={onToggleDiscussion}
+          aria-label={discussionOpen ? t('controls.collapseDiscussion') : t('controls.expandDiscussion')}
+          title={discussionOpen ? t('controls.collapseDiscussion') : t('controls.expandDiscussion')}
+        >
+          <IconDiscussion />
+        </button>
+      </div>
+    </div>
+  )
 }
