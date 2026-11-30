@@ -68,7 +68,7 @@ def _normalize_pages(raw_pages: Any) -> list[dict[str, Any]]:
 
 
 async def _load_pages(course_id: str) -> list[dict[str, Any]]:
-    """按课件 id 从 SQLite（嵌入式数据库）补齐正文；同步 IO 放线程池。"""
+    """按课件 id 从业务库（MySQL）补齐正文；同步 IO 放线程池。"""
     record = await asyncio.to_thread(course_db.get_course, course_id)
     if not record:
         return []

@@ -5,7 +5,7 @@
 - PUT    /llm-configs/{id}   更新配置（apiKey 留空表示保留原密钥）；
 - DELETE /llm-configs/{id}   删除配置及其模型。
 
-SQLite 同步 IO 全部用 to_thread 包裹，异常由存储层兜底，接口不抛 500。
+MySQL 同步 IO 全部用 to_thread 包裹，异常由存储层兜底，接口不抛 500。
 """
 
 import asyncio

@@ -96,7 +96,7 @@ def get_llm_config() -> Optional[dict]:
 async def resolve_llm_config(model_id: Optional[str]) -> Optional[dict]:
     """按前端传来的「配置 id:模型 id」解析运行参数；未命中回退系统默认。
 
-    SQLite 是同步 IO，这里用 to_thread 包一层，避免阻塞事件循环。
+    MySQL 访问是同步 IO，这里用 to_thread 包一层，避免阻塞事件循环。
     """
     raw = (model_id or "").strip()
     if not raw or raw == _PLATFORM_DEFAULT_ID:

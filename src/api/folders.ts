@@ -1,7 +1,7 @@
 import { API_BASE, fetchJson } from './http'
 import type { SseSignal } from './http'
 
-/** 「我的课堂」文件夹：后端 SQLite 持久化（早期版本存在 localStorage） */
+/** 「我的课堂」文件夹：后端 MySQL 持久化（早期版本存在 localStorage） */
 export interface CourseFolder {
   /** 文件夹 id */
   id: string

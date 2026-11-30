@@ -196,7 +196,7 @@ export default function HistorySection({
   const { t, lang } = useI18n()
   const [keyword, setKeyword] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
-  // 文件夹存在后端 SQLite：初次进入时拉取，操作以接口为准（失败回滚重拉）
+  // 文件夹由后端 MySQL 持久化：初次进入时拉取，操作以接口为准（失败回滚重拉）
   const [folders, setFolders] = useState<CourseFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = useState(false)
   const [folderModalOpen, setFolderModalOpen] = useState(false)

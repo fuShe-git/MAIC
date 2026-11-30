@@ -2,6 +2,7 @@
 
 开发/生产共用一套地址：物理文件放在 MAIC_OUTPUT_DIR（默认 server/outputs），
 对外只暴露 /api 开头的同源 URL，前端不再依赖 Vite 的 /@fs 开发期机制。
+业务数据（课件、文件夹、配置）存放在 MySQL，连接信息见 app.core.config.Settings 的 db_* 字段。
 """
 
 from pathlib import Path
@@ -22,7 +23,6 @@ def resolve_output_dir() -> Path:
 OUTPUT_DIR = resolve_output_dir()
 VIDEOS_DIR = OUTPUT_DIR / "videos"
 AUDIO_DIR = OUTPUT_DIR / "audio"
-DB_PATH = OUTPUT_DIR / "maic.db"
 
 
 def api_prefix() -> str:

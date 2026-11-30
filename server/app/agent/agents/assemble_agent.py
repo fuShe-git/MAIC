@@ -1,10 +1,10 @@
-"""课件组装子 agent（迁自旧 html_audio_assemble）+ quizList 追加 + SQLite 快照落库。
+"""课件组装子 agent（迁自旧 html_audio_assemble）+ quizList 追加 + MySQL 快照落库。
 
 - 常规：页面 + 音频组装成自包含课件 HTML，课件末尾附加课后练习，落盘并写资产库；
   练习默认隐藏，讲解播完后弹出「是否进入课后练习」确认，确认后才显示交互表单；
 - quiz_only 意图（新增能力 3）：把测验模块追加到历史课件 HTML 并更新同一条 DB 记录；
   无历史课件则生成独立测验页（单模块无音频）新建记录，此时练习直接展示；
-- 落库走 asyncio.to_thread（SQLite 是同步 IO），异常只记日志不阻断生成；
+- 落库走 asyncio.to_thread（MySQL 访问是同步 IO），异常只记日志不阻断生成；
 - MP4 导出注释块原样保留（暂不导出视频）。
 """
 
@@ -284,7 +284,7 @@ def _build_quiz_only_page(topic: str, quiz_list: list[dict], theme: Optional[dic
 
 
 async def assemble_agent(state: dict) -> dict:
-    """整理页面 + 音频 + 练习，组装课件 HTML 并写 SQLite 快照。"""
+    """整理页面 + 音频 + 练习，组装课件 HTML 并写 MySQL 快照。"""
     from app.tools.videoExport import estimate_duration  # noqa: F401  MP4 恢复时需要
 
     topic = (state.get("topic") or state.get("userIssue") or "课件").strip()
@@ -325,7 +325,7 @@ async def assemble_agent(state: dict) -> dict:
     cleanup_audio_outputs()
     _emit("assemble", "done", message="课件组装完成")
 
-    # 2. 写资产库快照（to_thread 包裹同步 SQLite）；失败页非空标记 partial
+    # 2. 写资产库快照（to_thread 包裹同步 MySQL 调用）；失败页非空标记 partial
     failed = list(state.get("failedPages") or [])
     status = "partial" if failed else "done"
     await _save_course_record(
@@ -452,7 +452,7 @@ async def _assemble_quiz_only(
 
 
 async def _save_course_record(**fields) -> None:
-    """写课件资产库（to_thread 包裹同步 SQLite），异常只记日志。"""
+    """写课件资产库（to_thread 包裹同步 MySQL 调用），异常只记日志。"""
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         await asyncio.to_thread(

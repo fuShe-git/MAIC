@@ -1,4 +1,4 @@
-"""课件文件夹接口：分组的持久化存储（SQLite）。
+"""课件文件夹接口：分组的持久化存储（MySQL）。
 
 - GET    /folders             列出全部文件夹（含课程顺序）；
 - POST   /folders             新建文件夹，可同时把一门课程移进去；
@@ -6,7 +6,7 @@
 - DELETE /folders/{id}        只删文件夹，课程回到未分组；
 - PUT    /folders/assignment  设置某门课程所属文件夹（空串 = 移出）。
 
-SQLite 同步 IO 全部用 to_thread 包裹，异常由存储层兜底，接口不抛 500。
+MySQL 同步 IO 全部用 to_thread 包裹，异常由存储层兜底，接口不抛 500。
 """
 
 import asyncio

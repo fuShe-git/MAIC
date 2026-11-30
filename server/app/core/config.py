@@ -25,8 +25,19 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8001
 
-    # 课件数据库与产物根目录；留空时默认 server/outputs
+    # 产物根目录（课件 HTML、音频等文件）；留空时默认 server/outputs
     maic_output_dir: str = ""
+
+    # MySQL 连接信息（业务数据：课件、文件夹、大模型与向量化配置）
+    # 兼容 MySQL 5.7 / 8.0；字符集固定 utf8mb4，才能存中文与 emoji
+    db_host: str = "localhost"
+    db_port: int = 3306
+    db_name: str = "maic"
+    db_user: str = "root"
+    db_password: str = ""
+    db_charset: str = "utf8mb4"
+    # 建立 TCP 连接的超时秒数，避免数据库不可达时请求长时间挂起
+    db_connect_timeout: int = 10
 
     # 所有业务接口统一前缀，便于前端统一代理
     api_prefix: str = "/api"

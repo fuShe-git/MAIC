@@ -2,7 +2,7 @@
 
 - 分页倒序（按创建时间）；DELETE 同步删除落盘的课件 HTML 文件；
 - GET /courses/{id}/html 直接返回课件 HTML 文本，供前端新窗口打开学习；
-- SQLite 同步 IO 全部 to_thread 包裹；DB 操作失败返回安全默认值，不抛 500。
+- MySQL 同步 IO 全部 to_thread 包裹；DB 操作失败返回安全默认值，不抛 500。
 """
 
 import asyncio

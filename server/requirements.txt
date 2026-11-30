@@ -18,3 +18,5 @@ mutagen>=1.47
 imageio-ffmpeg>=0.4
 # 课件导出 PPTX
 python-pptx>=1.0
+# 业务数据库（MySQL 5.7 / 8.0+）驱动，纯 Python 实现，免编译
+PyMySQL>=1.1

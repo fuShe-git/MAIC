@@ -869,7 +869,7 @@ async def _retry_failed_pages(
         Path(course_html_path).write_text(course_html, encoding="utf-8")
     cleanup_audio_outputs()
 
-    # 刷新快照与资产库（to_thread 包裹同步 SQLite）
+    # 刷新快照与资产库（to_thread 包裹同步 MySQL 调用）
     remaining = [
         row for row in failed_rows if int(row.get("ind") or -1) not in set(targets)
     ] + [row for row in still_failed]

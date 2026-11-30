@@ -1,26 +1,25 @@
-"""Embedding（向量化）配置持久化：SQLite 单条记录。
+"""Embedding（向量化）配置持久化：MySQL 单条记录。
 
 与 llm_configs 的多条配置不同，向量化服务只有一个全局配置，
-因此表用 `id = 1` 加 CHECK 约束，数据库层面保证「只能有一个值」。
+因此表用 `id = 1` 加 CHECK 约束（MySQL 8.0.16+ 生效），数据库层面保证「只能有一个值」。
 
 约定：
 - 未保存过配置时，读取结果回退 server/.env 的平台默认值，并标记 isDefault=True；
 - 密钥对外脱敏，空值或脱敏占位回传时表示保留原密钥；
 - 库里没填密钥时，运行时仍可使用 .env 里的 VECTOR_API_KEY；
-- 本模块全部是同步函数，调用方需用 asyncio.to_thread 包裹。
+- 本模块全部是同步函数，调用方需用 asyncio.to_thread 包裹；
+- 连接、事务与建表统一由 app.storage.mysql_db 提供。
 """
 
 import logging
 import os
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
 
-from app.core.paths import DB_PATH
+from app.storage.mysql_db import Row, open_connection
 
 # 显式指定 server/.env，避免其他模块先导入时读不到配置
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -35,40 +34,6 @@ DEFAULT_BASE_URL = os.getenv(
 DEFAULT_MODEL = os.getenv("VECTOR_MODEL", "text-embedding-v4")
 DEFAULT_DIMENSIONS = 1024
 DEFAULT_TIMEOUT = 120
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS embedding_config (
-    id          INTEGER PRIMARY KEY CHECK (id = 1),
-    base_url    TEXT NOT NULL DEFAULT '',
-    model       TEXT NOT NULL DEFAULT '',
-    dimensions  INTEGER NOT NULL DEFAULT 1024,
-    timeout     INTEGER NOT NULL DEFAULT 120,
-    api_key     TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL DEFAULT '',
-    updated_at  TEXT NOT NULL DEFAULT ''
-);
-"""
-
-
-def _connect() -> sqlite3.Connection:
-    """打开连接并启用 WAL；表不存在时建表。"""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(_SCHEMA)
-    return conn
-
-
-@contextmanager
-def _open():
-    """事务提交/回滚后统一关闭连接，避免句柄泄漏。"""
-    conn = _connect()
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
 
 
 def _now() -> str:
@@ -102,7 +67,7 @@ def _default_config(reveal_key: bool) -> dict:
     }
 
 
-def _row_config(row: sqlite3.Row, reveal_key: bool) -> dict:
+def _row_config(row: Row, reveal_key: bool) -> dict:
     """数据库行 → 对外字典；默认密钥脱敏。"""
     key = row["api_key"] or ""
     if reveal_key and not key:
@@ -121,9 +86,9 @@ def _row_config(row: sqlite3.Row, reveal_key: bool) -> dict:
 def get_config(reveal_key: bool = False) -> dict:
     """读取唯一的向量化配置；没有记录时返回平台默认值。"""
     try:
-        with _open() as conn:
+        with open_connection() as conn:
             row = conn.execute(
-                "SELECT * FROM embedding_config WHERE id = ?", (ROW_ID,)
+                "SELECT * FROM embedding_config WHERE id = %s", (ROW_ID,)
             ).fetchone()
             return _row_config(row, reveal_key) if row else _default_config(reveal_key)
     except Exception:
@@ -149,9 +114,9 @@ def save_config(
     """
     now = _now()
     try:
-        with _open() as conn:
+        with open_connection() as conn:
             row = conn.execute(
-                "SELECT api_key FROM embedding_config WHERE id = ?", (ROW_ID,)
+                "SELECT api_key FROM embedding_config WHERE id = %s", (ROW_ID,)
             ).fetchone()
             key = (api_key or "").strip()
             if not key or key.startswith(MASK_PREFIX):
@@ -161,19 +126,19 @@ def save_config(
                 """
                 INSERT INTO embedding_config
                     (id, base_url, model, dimensions, timeout, api_key, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    base_url = excluded.base_url,
-                    model = excluded.model,
-                    dimensions = excluded.dimensions,
-                    timeout = excluded.timeout,
-                    api_key = excluded.api_key,
-                    updated_at = excluded.updated_at
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    base_url = VALUES(base_url),
+                    model = VALUES(model),
+                    dimensions = VALUES(dimensions),
+                    timeout = VALUES(timeout),
+                    api_key = VALUES(api_key),
+                    updated_at = VALUES(updated_at)
                 """,
                 (ROW_ID, base_url, model, int(dimensions), int(timeout), key, now, now),
             )
             updated = conn.execute(
-                "SELECT * FROM embedding_config WHERE id = ?", (ROW_ID,)
+                "SELECT * FROM embedding_config WHERE id = %s", (ROW_ID,)
             ).fetchone()
             return _row_config(updated, reveal_key=False) if updated else None
     except Exception:
