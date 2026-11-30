@@ -68,7 +68,7 @@ const EyeIcon = ({ hidden }: { hidden: boolean }) => (
 
 /** Embedding 设置：兼容 OpenAI 协议的向量化服务，全局只有一份配置 */
 export default function EmbeddingSettings() {
-  const { t } = useI18n()
+  const { lang, t } = useI18n()
   const [config, setConfig] = useState<EmbeddingConfig | null>(null)
   const [draft, setDraft] = useState<Draft>(DEFAULT_DRAFT)
   const [loading, setLoading] = useState(true)
@@ -77,10 +77,11 @@ export default function EmbeddingSettings() {
   const [showKey, setShowKey] = useState(false)
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null)
 
-  // 切换语言会重新拉取配置：渲染期重置加载态，避免 effect 内同步 setState
-  const [prevT, setPrevT] = useState<typeof t>(t)
-  if (t !== prevT) {
-    setPrevT(t)
+  // 切换语言会重新拉取配置：渲染期重置加载态，避免 effect 内同步 setState。
+  // 这里记录 lang 而不是 t：t 是函数，作为 state 值会被 React 当作 updater 执行。
+  const [prevLang, setPrevLang] = useState(lang)
+  if (lang !== prevLang) {
+    setPrevLang(lang)
     setLoading(true)
   }
 
