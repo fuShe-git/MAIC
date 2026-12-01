@@ -195,15 +195,12 @@ def _fail(message: str) -> dict:
 
 
 def _count_updates(state: dict, dispatch: list[str], stage_of: dict) -> dict:
-    """为本轮派发累加计数（stage:agent）。"""
+    """为本轮派发累加计数（stage:agent），写回 state 的 dispatchCounts 字段。"""
     counts = dict(state.get("dispatchCounts") or {})
-    updates = {}
     for name in dispatch:
         key = f"{stage_of.get(name, name)}:{name}"
-        value = int(counts.get(key, 0)) + 1
-        counts[key] = value
-        updates[key] = value
-    return updates
+        counts[key] = int(counts.get(key, 0)) + 1
+    return {"dispatchCounts": counts}
 
 
 # ── 主管节点 ────────────────────────────────────────────────────────────────
@@ -283,8 +280,9 @@ async def supervisor_node(state: dict) -> dict:
         _emit("outline", "start", message="检测到事实冲突，正在重新生成大纲…")
         updates.update(_cascade_clear())
         updates.update(_count_updates(state, ["outline_agent"], {"outline_agent": "outline"}))
-        counts = dict(state.get("dispatchCounts") or {})
-        updates[stage_key] = int(counts.get(stage_key, 0)) + 1
+        counts = dict(updates.get("dispatchCounts") or {})
+        counts[stage_key] = int(counts.get(stage_key, 0)) + 1
+        updates["dispatchCounts"] = counts
         return {**updates, "dispatch": ["outline_agent"]}
 
     # ── 输出违规处理：改派大纲重生成（级联清空下游）──────────────────────
@@ -296,8 +294,9 @@ async def supervisor_node(state: dict) -> dict:
         updates.update(_cascade_clear())
         updates["outputUnsafe"] = False
         updates.update(_count_updates(state, ["outline_agent"], {"outline_agent": "outline"}))
-        counts = dict(state.get("dispatchCounts") or {})
-        updates[stage_key] = int(counts.get(stage_key, 0)) + 1
+        counts = dict(updates.get("dispatchCounts") or {})
+        counts[stage_key] = int(counts.get(stage_key, 0)) + 1
+        updates["dispatchCounts"] = counts
         return {**updates, "dispatch": ["outline_agent"]}
 
     # ── 失败页自动重试（受派发上限约束）────────────────────────────────────

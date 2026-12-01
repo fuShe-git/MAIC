@@ -4,9 +4,12 @@
 - POST /chat        一次性同步调用（既有行为不变）；
 - POST /chat/stream SSE 进度流（新增 confirm 终态、partial/failedPages 终态字段）；
 - POST /chat/confirm 人工确认大纲后恢复执行（SSE，interrupt 恢复）；
-- POST /chat/generate 用已确认的大纲/样式新开线程生成课件（SSE）；
-- POST /chat/retry  手动重试失败页（图外直调 agent + 重组装，不受 dispatch 上限约束）。
+- POST /chat/generate 用已确认的大纲/样式新开线程生成课件（SSE，后台任务托管）；
+- POST /chat/retry  手动重试失败页（图外直调 agent + 重组装，不受 dispatch 上限约束）；
+- POST /chat/preparation/start 后台生成大纲与主题，页面离开不中断；
+- POST /chat/cancel 仅在用户显式点击「停止生成」时取消课件生成任务。
 
+准备与课件生成任务由服务端后台协程托管，SSE 只是订阅；客户端断开不会取消任务。
 进度事件结构：{step, status, current, total, message, data}，data 是各阶段的领域字段
 （topic / topic_path / courseHtml / videoUrl / partial / failedPages / courseId 等）。
 """
@@ -47,8 +50,9 @@ from app.agent.nodes import (
 )
 from app.core.paths import artifact_url, user_audio_dir, user_videos_dir
 from app.core.security import get_current_phone
+from app.core.task_events import task_events
 from app.core.user_context import reset_current_phone, set_current_phone
-from app.storage import course_db
+from app.storage import course_db, task_db
 from app.tools.audioCreate import tts_save
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
 from app.tools.videoExport import estimate_duration, read_duration
@@ -81,14 +85,19 @@ def _request_lang(payload, phone: str) -> str:
     return detect_output_lang(text)
 
 
-# ── 生成任务注册表：「手机号 + runId」→ 后台 asyncio.Task ─────────────────────
-# 前端中断/返回/刷新时先用 runId 调 /chat/cancel 主动 cancel 任务；
-# 同时 SSE 生成器 finally 也会兜底 cancel，避免前端只 abort 连接而漏取消。
+# ── 后台任务注册表 ────────────────────────────────────────────────────────────
+# 课件生成任务按「手机号 + runId」登记，只有显式 /chat/cancel 会取消；
+# SSE 断开只取消订阅，不动后台协程。准备阶段单独登记，不接受停止按钮取消。
 _running_tasks: dict[str, asyncio.Task] = {}
+_prep_tasks: dict[str, asyncio.Task] = {}
 
 
 def _task_key(phone: str, run_id: str) -> str:
     return f"{phone}::{run_id}"
+
+
+def _event_key(phone: str, task_id: str) -> str:
+    return _task_key(phone, task_id)
 
 
 def _register_task(phone: str, run_id: str, task: asyncio.Task) -> None:
@@ -102,8 +111,19 @@ def _forget_task(phone: str, run_id: str, task: asyncio.Task) -> None:
         _running_tasks.pop(key, None)
 
 
+def _register_prep_task(phone: str, task_id: str, task: asyncio.Task) -> None:
+    if task_id:
+        _prep_tasks[_event_key(phone, task_id)] = task
+
+
+def _forget_prep_task(phone: str, task_id: str, task: asyncio.Task) -> None:
+    key = _event_key(phone, task_id)
+    if task_id and _prep_tasks.get(key) is task:
+        _prep_tasks.pop(key, None)
+
+
 def _cancel_task(phone: str, run_id: str) -> bool:
-    """按「手机号 + runId」取消正在执行的生成任务；返回是否命中。"""
+    """按「手机号 + runId」取消正在执行的课件生成任务；返回是否命中。"""
     task = _running_tasks.get(_task_key(phone, run_id))
     if task and not task.done():
         task.cancel()
@@ -188,11 +208,31 @@ class ConfirmRequest(BaseModel):
     theme: Optional[dict] = None         # 用户选择的 PPT 样式，恢复后注入图状态
 
 
+class PreparationRequest(BaseModel):
+    message: str                          # 用户原始输入；重生成时也可传原始主题
+    scope: str = "all"                    # all / outline / theme：重生成时只重跑其中一项
+    taskId: Optional[str] = None          # 已有任务 id：重新生成大纲/主题时复用同一条记录
+    topic: Optional[str] = None           # 真实讲解主题；重生成大纲时避免把操作指令当主题
+    outlineHint: Optional[str] = None     # 用户对大纲的补充要求
+    precheckToken: Optional[str] = None   # 前置校验凭证，跳过图内重复校验
+    sessionId: Optional[str] = None       # 会话 id（历史与快照）
+    modelId: Optional[str] = None         # 所选模型
+    feedback: Optional[str] = None        # 重新生成主题的修改意见
+    currentThemes: Optional[list] = None  # 当前候选样式，供定向调整
+
+
+class PreparationResponse(BaseModel):
+    taskId: str
+    runId: str
+    status: str = "preparing"
+
+
 class GenerateRequest(BaseModel):
     topic: str                           # 用户最终确认的讲解主题
     catalogList: Optional[list] = None   # 用户最终确认的大纲
     theme: Optional[dict] = None         # 用户选择的 PPT 样式
     sessionId: Optional[str] = None      # 产物快照的会话 id
+    taskId: Optional[str] = None         # 首页记录对应的任务 id；状态由后端统一维护
     runId: Optional[str] = None          # 本次生成任务 id（中断/取消定位用）
     modelId: Optional[str] = None        # 所选模型
 
@@ -207,7 +247,8 @@ class RetryRequest(BaseModel):
 
 
 class CancelRequest(BaseModel):
-    runId: str                           # 要取消的生成任务 id
+    runId: str                           # 要取消的课件生成任务 runId
+    taskId: Optional[str] = None         # 对应记录 id；命不命中都要把它标为已停止
 
 
 # ── POST /chat/precheck：进入生成页前做输入违规 + 是否有讲解主题校验 ────────
@@ -308,6 +349,81 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+async def _stream_events(phone: str, task_id: str):
+    """订阅任务事件总线；客户端断开只退出本生成器，不影响后台任务。"""
+    key = _event_key(phone, task_id)
+    queue = task_events.subscribe(key)
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=15)
+            except asyncio.TimeoutError:
+                # 心跳注释帧：保持代理与浏览器连接活跃，不代表任务进度
+                yield ": ping\n\n"
+                continue
+            if event is None:
+                break
+            yield _sse(event)
+    finally:
+        task_events.unsubscribe(key, queue)
+
+
+async def _run_background(
+    phone: str,
+    model_id: Optional[str],
+    lang: str,
+    event_key: str,
+    runner,
+    task_id: Optional[str] = None,
+) -> None:
+    """在独立协程里重建请求上下文并把进度写入任务事件总线。"""
+    try:
+        model_config = await resolve_llm_config(phone, model_id)
+        llm_token = set_llm_config(model_config)
+        lang_token = set_output_lang(lang)
+        phone_token = set_current_phone(phone)
+        set_progress_emitter(task_events.publisher(event_key))
+        try:
+            await runner()
+        finally:
+            set_progress_emitter(None)
+            reset_current_phone(phone_token)
+            reset_output_lang(lang_token)
+            reset_llm_config(llm_token)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("后台生成任务启动失败")
+        if task_id:
+            await asyncio.to_thread(
+                task_db.update_task,
+                phone,
+                task_id,
+                status="failed",
+                error=_friendly_error_message(exc)[:512],
+            )
+        task_events.publish(event_key, {
+            "step": "error",
+            "status": "done",
+            "message": "生成任务启动失败，请重试",
+        })
+        task_events.publish(event_key, None)
+
+
+def _merge_result(phone: str, task_id: str, patch: dict) -> dict:
+    """把终态字段合并进已有 result_json，保留用户选中的大纲/样式等上下文。"""
+    previous = task_db.get_task(phone, task_id) or {}
+    result = dict(previous.get("result") or {})
+    result.update(patch)
+    return result
+
+
+def _title_of(text: str) -> str:
+    """生成记录标题：取首行并限长，和首页卡片展示宽度一致。"""
+    first_line = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+    return first_line[:80] or "新的生成任务"
+
+
 def _snapshot_course_id(phone: str, session_id: str) -> str:
     """从当前用户会话快照里取最近一次课件 id（供前端跳转课件库）。"""
     snapshot = sessions.get_snapshot(phone, session_id)
@@ -368,6 +484,201 @@ def _push_terminal(phone: str, state: dict, session_id: str, payload: dict) -> N
         courseId=_snapshot_course_id(phone, session_id),
         threadId=payload["threadId"],
         message="课件生成完成",
+    )
+
+
+# ── POST /chat/preparation/start：后台生成大纲与主题（页面离开不中断）────────
+@router.post("/chat/preparation/start", response_model=PreparationResponse)
+async def start_preparation(
+    payload: PreparationRequest,
+    phone: str = Depends(get_current_phone),
+):
+    """创建/复用一条生成任务，后台并发跑大纲与主题。
+
+    返回后客户端可以离开页面；任务状态持续写入 generation_tasks，
+    重开页面时通过任务列表或 SSE 重新订阅即可看到结果。
+    """
+    task_id = (payload.taskId or "").strip() or uuid4().hex
+    run_id = uuid4().hex
+    session_id = (payload.sessionId or "").strip()
+    scope = payload.scope if payload.scope in {"all", "outline", "theme"} else "all"
+    topic = (payload.topic or "").strip() or _title_of(payload.message)
+    existing = await asyncio.to_thread(task_db.get_task, phone, task_id) if payload.taskId else None
+
+    if existing:
+        await asyncio.to_thread(
+            task_db.update_task,
+            phone,
+            task_id,
+            status="preparing",
+            stage="outline_theme",
+            topic=topic,
+            message=payload.message,
+            session_id=session_id or existing.get("sessionId", ""),
+            model_id=payload.modelId or existing.get("modelId", ""),
+            run_id=run_id,
+            error="",
+        )
+    else:
+        await asyncio.to_thread(
+            task_db.create_task,
+            phone,
+            task_id,
+            topic,
+            payload.message,
+            session_id=session_id,
+            model_id=payload.modelId or "",
+            run_id=run_id,
+        )
+
+    event_key = _event_key(phone, task_id)
+    task_events.clear(event_key)
+    history = sessions.get_history(phone, session_id) if session_id else []
+    prechecked_topic = (
+        sessions.get_precheck_topic(phone, session_id, payload.precheckToken, payload.message)
+        if payload.precheckToken else ""
+    )
+    # 首次进入准备工作台时记录用户原话；重新生成大纲/主题不重复写聊天历史
+    if session_id and not existing:
+        sessions.append_message(phone, session_id, "user", payload.message)
+
+    async def _prepare_runner() -> None:
+        cached = await asyncio.to_thread(task_db.get_task, phone, task_id) or {}
+        effective_topic = str(cached.get("topic") or topic)
+
+        async def _outline_job() -> dict:
+            if scope == "theme" and cached.get("outline"):
+                return dict(cached["outline"])
+            state = await run_classroom(
+                payload.message,
+                phone=phone,
+                thread_id=uuid4().hex,
+                auto_confirm=False,
+                outline_only=True,
+                topic=effective_topic if scope == "outline" else None,
+                outline_hint=payload.outlineHint or "",
+                prechecked_topic=prechecked_topic,
+                history=history,
+                session_id=session_id,
+            )
+            _terminal = _terminal_payload(state)
+            _push_terminal(phone, state, session_id, _terminal)
+            if not is_interrupted(state):
+                raise RuntimeError("大纲生成未完成，请重新生成")
+            return {
+                "catalogList": state.get("catalogList") or [],
+                "threadId": state.get("threadId") or "",
+                "topic": state.get("topic") or effective_topic,
+            }
+
+        async def _theme_job() -> dict:
+            if scope == "outline" and cached.get("themes"):
+                return dict(cached["themes"])
+            themes, degraded = await generate_theme_templates(
+                message=effective_topic,
+                feedback=(payload.feedback or "").strip(),
+                current_themes=payload.currentThemes or (cached.get("themes") or {}).get("themes"),
+            )
+            return {"themes": themes, "degraded": bool(degraded)}
+
+        try:
+            outline, theme_result = await asyncio.gather(_outline_job(), _theme_job())
+            await asyncio.to_thread(
+                task_db.update_task,
+                phone,
+                task_id,
+                status="awaiting_review",
+                stage="review",
+                outline_json=outline,
+                themes_json=theme_result,
+                thread_id=outline.get("threadId", ""),
+                error="",
+            )
+            task_events.publish(event_key, {
+                "step": "confirm",
+                "status": "done",
+                "catalogList": outline.get("catalogList") or [],
+                "threadId": outline.get("threadId") or "",
+                "themes": theme_result.get("themes") or [],
+                "message": "大纲和主题已生成，待审核后生成课件",
+            })
+            task_events.publish(event_key, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("大纲/主题后台生成失败")
+            message = _friendly_error_message(exc)
+            await asyncio.to_thread(
+                task_db.update_task,
+                phone,
+                task_id,
+                status="failed",
+                error=message[:512],
+            )
+            _emit("error", "done", message=message)
+            task_events.publish(event_key, None)
+        finally:
+            _forget_prep_task(phone, task_id, bg_task)
+
+    bg_task = asyncio.create_task(
+        _run_background(
+            phone,
+            payload.modelId,
+            detect_output_lang(payload.message),
+            event_key,
+            _prepare_runner,
+            task_id=task_id,
+        )
+    )
+    _register_prep_task(phone, task_id, bg_task)
+    return PreparationResponse(taskId=task_id, runId=run_id, status="preparing")
+
+
+@router.get("/chat/tasks")
+async def list_generation_tasks(phone: str = Depends(get_current_phone)) -> dict:
+    """列出当前用户的生成任务（首页列表与断线恢复共用）。"""
+    items = await asyncio.to_thread(task_db.list_tasks, phone)
+    return {"total": len(items), "items": items}
+
+
+@router.get("/chat/preparation/{task_id}")
+async def get_preparation_task(
+    task_id: str,
+    phone: str = Depends(get_current_phone),
+) -> dict:
+    """取单条准备任务详情；刷新/重开页面后用它回填准备台。"""
+    task = await asyncio.to_thread(task_db.get_task, phone, task_id)
+    return task or {}
+
+
+@router.get("/chat/tasks/{task_id}/stream")
+async def stream_generation_progress(
+    task_id: str,
+    phone: str = Depends(get_current_phone),
+):
+    """仅订阅已有任务的进度（回放已缓存事件），不启动也不取消后台任务。
+
+    页面退出后重新进入生成界面时调用：服务端任务仍在跑，本接口只把事件总线
+    里已产生的进度回放到当前连接，后续进度继续实时推送；断开不影响任务本身。
+    """
+    record = await asyncio.to_thread(task_db.get_task, phone, task_id)
+    if not record:
+        async def _missing():
+            yield _sse({
+                "step": "error",
+                "status": "done",
+                "message": "生成任务不存在或已失效，请重新创建",
+            })
+        return StreamingResponse(_missing(), media_type="text/event-stream")
+
+    return StreamingResponse(
+        _stream_events(phone, task_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -614,19 +925,46 @@ async def chat_generate(
 
     每次调用都新建图线程：停止生成后再次生成时，旧线程的检查点里可能残留
     上一次的课件产物，恢复旧线程会把旧结果当成新结果返回。
+    生成跑在后台协程；SSE 断开只取消订阅，任务与首页记录继续更新。
     """
     session_id = (payload.sessionId or "").strip()
     run_id = (payload.runId or "").strip() or uuid4().hex
+    task_id = (payload.taskId or "").strip()
     topic = (payload.topic or "").strip()
     catalog_list = payload.catalogList or []
-    events: asyncio.Queue = asyncio.Queue()
-    model_config = await resolve_llm_config(phone, payload.modelId)
+    event_task_id = task_id or run_id
+    event_key = _event_key(phone, event_task_id)
+
+    if task_id:
+        record = await asyncio.to_thread(task_db.get_task, phone, task_id)
+        if not record:
+            async def _bad():
+                yield _sse({"step": "error", "status": "done", "message": "生成记录不存在，请重新创建"})
+            return StreamingResponse(_bad(), media_type="text/event-stream")
+        merged = await asyncio.to_thread(
+            _merge_result,
+            phone,
+            task_id,
+            {"catalogList": catalog_list, "theme": payload.theme or {}},
+        )
+        await asyncio.to_thread(
+            task_db.update_task,
+            phone,
+            task_id,
+            status="generating",
+            stage="course",
+            run_id=run_id,
+            topic=topic or record.get("topic", ""),
+            result_json=merged,
+            error="",
+        )
+
+    task_events.clear(event_key)
 
     async def _runner():
         try:
             if not topic or not catalog_list:
-                _emit("error", "done", message="缺少主题或大纲，请先完成大纲确认")
-                return
+                raise RuntimeError("缺少主题或大纲，请先完成大纲确认")
             state = await start_classroom(
                 topic,
                 catalog_list,
@@ -636,49 +974,61 @@ async def chat_generate(
             )
             result = _terminal_payload(state)
             _push_terminal(phone, state, session_id, result)
+            course_id = await asyncio.to_thread(_snapshot_course_id, phone, session_id)
+            if task_id:
+                patch = {
+                    "courseHtml": result["courseHtml"],
+                    "videoUrl": result["videoUrl"],
+                    "partial": result["partial"],
+                    "failedPages": result["failedPages"],
+                    "courseId": course_id,
+                }
+                merged = await asyncio.to_thread(_merge_result, phone, task_id, patch)
+                await asyncio.to_thread(
+                    task_db.update_task,
+                    phone,
+                    task_id,
+                    status="done",
+                    course_id=course_id,
+                    result_json=merged,
+                    error="",
+                )
+        except asyncio.CancelledError:
+            if task_id:
+                await asyncio.to_thread(
+                    task_db.update_task, phone, task_id, status="cancelled"
+                )
+            raise
         except Exception as exc:
             logger.exception("生成课件失败")
-            _emit("error", "done", message=_friendly_error_message(exc))
+            message = _friendly_error_message(exc)
+            _emit("error", "done", message=message)
+            if task_id:
+                await asyncio.to_thread(
+                    task_db.update_task,
+                    phone,
+                    task_id,
+                    status="failed",
+                    error=message[:512],
+                )
         finally:
-            events.put_nowait(None)
-            set_progress_emitter(None)
+            task_events.publish(event_key, None)
+            _forget_task(phone, run_id, bg_task)
 
-    async def _event_stream():
-        set_progress_emitter(events.put_nowait)
-        # create_task 会复制当前上下文：后台任务里的 get_llm 能读到本次所选模型
-        llm_token = set_llm_config(model_config)
-        lang_token = set_output_lang(_request_lang(payload, phone))
-        phone_token = set_current_phone(phone)
-        task = asyncio.create_task(_runner())
-        _register_task(phone, run_id, task)
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(events.get(), timeout=300)
-                except asyncio.TimeoutError:
-                    yield _sse({"step": "error", "status": "done", "message": "请求超时"})
-                    break
-                if event is None:
-                    break
-                yield _sse(event)
-        finally:
-            _forget_task(phone, run_id, task)
-            set_progress_emitter(None)
-            if not task.done():
-                task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("生成任务收尾异常")
-            finally:
-                reset_current_phone(phone_token)
-                reset_output_lang(lang_token)
-                reset_llm_config(llm_token)
+    bg_task = asyncio.create_task(
+        _run_background(
+            phone,
+            payload.modelId,
+            _request_lang(payload, phone),
+            event_key,
+            _runner,
+            task_id=task_id or None,
+        )
+    )
+    _register_task(phone, run_id, bg_task)
 
     return StreamingResponse(
-        _event_stream(),
+        _stream_events(phone, event_task_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -962,18 +1312,31 @@ async def _retry_failed_pages(
     )
 
 
-# ── POST /chat/cancel：主动取消正在进行的生成任务 ───────────────────────────
+# ── POST /chat/cancel：仅在用户显式停止时取消课件生成 ────────────────────────
 @router.post("/chat/cancel")
 async def chat_cancel(
     payload: CancelRequest,
     phone: str = Depends(get_current_phone),
 ):
-    """按「当前用户 + runId」取消后台生成任务。
+    """按「当前用户 + runId」取消课件生成任务，并把对应记录标为已停止。
 
-    前端在「中断生成 / 返回首页 / 刷新页面」时调用，让服务端停止跑图（不只是断开 SSE 连接）。
-    返回 cancelled 表示是否命中了一个仍在运行的任务。
+    返回/刷新/关闭页面不再调用此接口；只有生成页的「停止生成」按钮会触发。
     """
     run_id = (payload.runId or "").strip()
+    task_id = (payload.taskId or "").strip()
     cancelled = _cancel_task(phone, run_id) if run_id else False
-    logger.info("取消生成任务 runId=%s，命中=%s", run_id or "(空)", cancelled)
+    if task_id:
+        record = await asyncio.to_thread(task_db.get_task, phone, task_id)
+        if record and record.get("status") == "generating":
+            await asyncio.to_thread(
+                task_db.update_task, phone, task_id, status="cancelled"
+            )
+        key = _event_key(phone, task_id)
+        task_events.publish(key, {
+            "step": "error",
+            "status": "done",
+            "message": "已停止生成",
+        })
+        task_events.publish(key, None)
+    logger.info("取消生成任务 runId=%s taskId=%s，命中=%s", run_id or "(空)", task_id or "(空)", cancelled)
     return {"cancelled": cancelled}

@@ -109,6 +109,13 @@ export const en: Record<MessageKey, string> = {
 
   'history.title': 'My classroom',
   'history.loading': 'Loading…',
+  'history.task.preparing': 'Generating outline and themes',
+  'history.task.awaitingReview': 'Ready for review',
+  'history.task.generating': 'Generating courseware',
+  'history.task.failed': 'Generation failed',
+  'history.task.cancelled': 'Generation stopped',
+  'history.task.reviewHint': 'Click to review and continue',
+  'history.task.resumeHint': 'Click to resume generation progress',
   'history.empty': 'No lessons yet',
   'history.noMatch': 'No matching lessons',
   'history.open': 'Continue learning',

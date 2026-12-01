@@ -1,13 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { cancelGeneration, chatStream, generateCourse, precheckInput, retryFailedPages } from './api/chat'
-import type { ChatResponse, OutlineModule, ProgressEvent, ProgressStep } from './api/chat'
+import {
+  cancelGeneration,
+  generateCourse,
+  getPreparationTask,
+  precheckInput,
+  retryFailedPages,
+  startPreparation,
+  streamTaskProgress,
+} from './api/chat'
+import type {
+  ChatResponse,
+  GenerationTask,
+  OutlineModule,
+  ProgressEvent,
+  ProgressStep,
+  PreparationRequest,
+} from './api/chat'
 import { getCourse } from './api/courses'
 import { generatedHtmlUrl, listGeneratedFiles } from './api/generated'
 import type { GeneratedCourse } from './api/generated'
 import { listLlmConfigs } from './api/llmConfigs'
 import type { LlmConfig } from './api/llmConfigs'
 import { toPageItems } from './utils/courseContext'
-import { FALLBACK_THEMES, generateThemes } from './api/theme'
+import { FALLBACK_THEMES } from './api/theme'
 import type { ThemeTemplate } from './api/theme'
 import PrepareWorkspace from './components/PrepareWorkspace'
 import type { OutlinePanelStatus, PrepareStep, ThemePanelStatus } from './components/PrepareWorkspace'
@@ -120,8 +135,8 @@ function App() {
   const [prepareStep, setPrepareStep] = useState<PrepareStep>('outline')
   const [wait, setWait] = useState<WaitState>(INITIAL_WAIT)
   const [lecture, setLecture] = useState<ChatResponse | null>(null)
-  // 会话 id：每次生成固定一个，失败页重试靠它定位产物快照
-  const [sessionId] = useState(() => `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
+  // 会话 id：每次生成固定一个，失败页重试靠它定位产物快照；从历史任务恢复时可被回填
+  const [sessionId, setSessionId] = useState(() => `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
   // 准备工作台：大纲与 PPT 样式各自独立加载、调试
   const [pendingOutline, setPendingOutline] = useState<OutlineModule[]>([])
   const [outlineDraft, setOutlineDraft] = useState<OutlineModule[]>([])
@@ -146,6 +161,9 @@ function App() {
   const runIdRef = useRef('')
   const topicRef = useRef('')
   const settledRef = useRef(false)
+  // 生成任务记录：准备与课件阶段共用同一 taskId；页面离开只断开订阅，不取消任务
+  const taskIdRef = useRef('')
+  const prepPollRef = useRef<number | null>(null)
   const busy =
     precheckBusy ||
     (view === 'prepare' &&
@@ -247,15 +265,22 @@ function App() {
     }
   }, [modelMenuOpen])
 
-  // 进入首页时拉取生成记录；后端不可用时静默降级为空列表
+  // 首页记录轮询：进行中任务由后端托管，页面只需定时读取最新状态
   useEffect(() => {
     if (view !== 'home') return
-    const controller = new AbortController()
-    listGeneratedFiles(controller.signal)
-      .then((data) => setGenerated(data.items ?? []))
-      .catch(() => setGenerated([]))
-      .finally(() => setGeneratedLoaded(true))
-    return () => controller.abort()
+    let alive = true
+    const load = () => {
+      listGeneratedFiles()
+        .then((data) => { if (alive) setGenerated(data.items ?? []) })
+        .catch(() => { if (alive) setGenerated([]) })
+        .finally(() => { if (alive) setGeneratedLoaded(true) })
+    }
+    load()
+    const timer = window.setInterval(load, 5000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
   }, [view])
 
   // 播放页缺少讲解正文时，按 courseId 从课件库补齐，供首次讨论携带整份课件
@@ -279,19 +304,9 @@ function App() {
     return () => controller.abort()
   }, [view, lecture?.courseId, lecture?.pageList])
 
-  // 刷新/关闭页面：通知后端取消后台生成任务（keepalive 尽力保证请求送达）
-  useEffect(() => {
-    const notifyCancel = () => {
-      const runId = runIdRef.current
-      const outlineRunId = outlineRunIdRef.current
-      precheckAbortRef.current?.abort()
-      outlineAbortRef.current?.abort()
-      themeAbortRef.current?.abort()
-      if (runId) cancelGeneration(runId, true).catch(() => {})
-      if (outlineRunId) cancelGeneration(outlineRunId, true).catch(() => {})
-    }
-    window.addEventListener('pagehide', notifyCancel)
-    return () => window.removeEventListener('pagehide', notifyCancel)
+  // 页面卸载只清理本地轮询；后端任务由服务端托管，不因离开页面而取消
+  useEffect(() => () => {
+    if (prepPollRef.current !== null) window.clearInterval(prepPollRef.current)
   }, [])
 
   /** 把单条 SSE 进度事件映射到当前流：准备阶段只关心大纲终态，生成阶段关心完整进度 */
@@ -420,96 +435,99 @@ function App() {
     precheckAbortRef.current = null
   }
 
-  /** 取消准备阶段的大纲流（含后端任务） */
-  function cancelOutlineTask() {
-    const runId = outlineRunIdRef.current
-    outlineAbortRef.current?.abort()
-    outlineAbortRef.current = null
-    outlineRunIdRef.current = ''
-    if (runId) cancelGeneration(runId, true).catch(() => {})
+  function clearPrepPolling() {
+    if (prepPollRef.current !== null) {
+      window.clearInterval(prepPollRef.current)
+      prepPollRef.current = null
+    }
   }
 
-  /** 取消准备阶段的样式请求 */
-  function cancelThemeTask() {
-    themeAbortRef.current?.abort()
-    themeAbortRef.current = null
-  }
+  /** 用后台任务结果回填准备台，供轮询完成与首页「待审核后生成」共用 */
+  function applyPreparationTask(task: GenerationTask) {
+    if (!task.taskId) return
+    taskIdRef.current = task.taskId
+    if (task.sessionId) setSessionId(task.sessionId)
+    if (task.modelId) setModelId(task.modelId)
+    if (task.message) sourceMessageRef.current = task.message
 
-  /** 发起/重新发起大纲流：只跑到大纲确认事件即停 */
-  function runOutlineStream(
-    message: string,
-    mode: 'loading' | 'regenerating',
-    options?: { topic?: string; outlineHint?: string; precheckToken?: string },
-  ) {
-    cancelOutlineTask()
-    const controller = new AbortController()
-    const runId = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    outlineAbortRef.current = controller
-    outlineRunIdRef.current = runId
-    outlineSettledRef.current = false
-    streamModeRef.current = 'outline'
-    setOutlineStatus(mode)
+    const outline = task.outline ?? {}
+    const catalogList = outline.catalogList ?? []
+    const title = task.topic || outline.topic || sourceMessageRef.current
+    setCourseTitle(title)
+    topicRef.current = outline.topic || task.topic || sourceMessageRef.current
+    setPendingOutline(catalogList)
+    setOutlineDraft(catalogList)
+    setThreadId(outline.threadId ?? '')
+    setOutlineStatus('ready')
     setOutlineError('')
 
-    // modelId 为「系统默认」时后端会回退 .env 的默认模型
-    chatStream(
-      {
-        message,
-        sessionId,
-        runId,
-        modelId,
-        autoConfirm: false,
-        outlineOnly: mode === 'regenerating',
-        topic: options?.topic,
-        outlineHint: options?.outlineHint,
-        precheckToken: options?.precheckToken,
-      },
-      handleEvent,
-      controller.signal,
+    const themes = task.themes?.themes?.length ? task.themes.themes : FALLBACK_THEMES
+    setThemes(themes)
+    setThemeStatus('ready')
+    setThemeError('')
+    setSelectedThemeId((prev) =>
+      prev && themes.some((item) => item.id === prev) ? prev : (themes[0]?.id ?? ''),
     )
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return
-        setOutlineStatus('error')
-        setOutlineError(err instanceof Error ? err.message : '大纲生成失败，请调整主题后重试')
-      })
-      .then(() => {
-        if (controller.signal.aborted || outlineSettledRef.current) return
-        setOutlineStatus('error')
-        setOutlineError('大纲生成连接已断开，请重新生成')
-      })
-      .finally(() => {
-        if (outlineAbortRef.current === controller) outlineAbortRef.current = null
-        if (outlineRunIdRef.current === runId) outlineRunIdRef.current = ''
-      })
+    setStage('prepare')
+    setView('prepare')
   }
 
-  /** 发起/重新发起 PPT 样式生成；降级为内置模板时按正常流程继续，不阻断课件生成 */
-  function runThemeRequest(payload: { message: string; feedback?: string; currentThemes?: ThemeTemplate[] }, mode: 'loading' | 'regenerating') {
-    cancelThemeTask()
-    const controller = new AbortController()
-    themeAbortRef.current = controller
-    setThemeStatus(mode)
-    setThemeError('')
-
-    // 模型失败或解析不完整时，内置模板与正常结果走同一套选中逻辑
-    const applyThemes = (list: ThemeTemplate[]) => {
-      setThemes(list)
-      setThemeStatus('ready')
-      setThemeError('')
-      setSelectedThemeId((prev) => (prev && list.some((item) => item.id === prev) ? prev : (list[0]?.id ?? '')))
+  /** 轮询准备任务：状态落库后回填准备台，页面离开也不影响后端继续跑 */
+  function pollPreparationTask(taskId: string) {
+    clearPrepPolling()
+    let stopped = false
+    const poll = async () => {
+      if (stopped) return
+      try {
+        const task = await getPreparationTask(taskId)
+        if (stopped || !task.taskId) return
+        if (task.status === 'awaiting_review') {
+          stopped = true
+          clearPrepPolling()
+          applyPreparationTask(task)
+          return
+        }
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          stopped = true
+          clearPrepPolling()
+          const message = task.error || '大纲和主题生成失败，请重新生成'
+          setOutlineStatus('error')
+          setThemeStatus('error')
+          setOutlineError(message)
+          setThemeError(message)
+        }
+      } catch {
+        // 单次轮询失败不影响后台任务，下一轮继续
+      }
     }
+    void poll()
+    prepPollRef.current = window.setInterval(() => { void poll() }, 5000)
+  }
 
-    generateThemes({ ...payload, modelId }, controller.signal)
+  /** 启动一次准备任务（首次或重新生成大纲/主题） */
+  function startPreparationTask(payload: PreparationRequest, mode: 'loading' | 'regenerating') {
+    clearPrepPolling()
+    if (payload.scope !== 'theme') {
+      setOutlineStatus(mode)
+      setOutlineError('')
+    }
+    if (payload.scope !== 'outline') {
+      setThemeStatus(mode)
+      setThemeError('')
+    }
+    setStage('prepare')
+    setView('prepare')
+    startPreparation(payload)
       .then((response) => {
-        if (controller.signal.aborted) return
-        applyThemes(response.themes?.length ? response.themes : FALLBACK_THEMES)
+        taskIdRef.current = response.taskId
+        pollPreparationTask(response.taskId)
       })
-      .catch(() => {
-        if (controller.signal.aborted) return
-        applyThemes(FALLBACK_THEMES)
-      })
-      .finally(() => {
-        if (themeAbortRef.current === controller) themeAbortRef.current = null
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : '任务创建失败，请重试'
+        setOutlineStatus('error')
+        setThemeStatus('error')
+        setOutlineError(message)
+        setThemeError(message)
       })
   }
 
@@ -535,10 +553,10 @@ function App() {
       settledRef.current = false
     }
 
+    clearPrepPolling()
+    taskIdRef.current = ''
     cancelPrecheckTask()
-    cancelOutlineTask()
-    cancelThemeTask()
-    cancelActiveRun()
+    cancelActiveRun(false)
 
     const controller = new AbortController()
     precheckAbortRef.current = controller
@@ -565,8 +583,13 @@ function App() {
       resetPrepareState()
       setView('prepare')
 
-      runOutlineStream(message, 'loading', { topic, precheckToken: result.token })
-      runThemeRequest({ message: topic }, 'loading')
+      startPreparationTask({
+        message,
+        topic,
+        precheckToken: result.token || '',
+        sessionId,
+        modelId,
+      }, 'loading')
     } catch {
       if (controller.signal.aborted) return
       resetPrepareState()
@@ -584,29 +607,28 @@ function App() {
   }
 
   /**
-   * 统一中断：断开前端 SSE 连接 + 通知后端 cancel 后台任务。
-   * 返回当前 runId（供确认页等复用）；中断后 ref 立即清空，避免重复通知。
+   * 断开当前 SSE 订阅；只有显式停止才通知后端取消任务。
+   * 返回/刷新/关闭调用 notifyBackend=false，后台生成继续跑。
    */
-  function cancelActiveRun(): string {
+  function cancelActiveRun(notifyBackend = true): string {
     const runId = runIdRef.current
+    const taskId = taskIdRef.current
     abortRef.current?.abort()
     abortRef.current = null
     runIdRef.current = ''
-    if (runId) {
-      // 通知后端真正停止跑图；刷新/卸载场景用 keepalive 提高送达率
-      cancelGeneration(runId, true).catch(() => {
-        // 取消失败不影响本地中断（服务端 SSE finally 也会兜底 cancel）
+    if (notifyBackend && runId) {
+      cancelGeneration(runId, taskId).catch(() => {
+        // 取消失败不影响本地中断；任务状态仍以后端记录为准
       })
     }
     return runId
   }
 
-  /** 返回首页：前置校验、准备阶段两条任务与生成阶段任务全部取消并复位 */
+  /** 返回首页：只断开本地订阅并复位界面，不取消服务端任务 */
   function handleBackToHome() {
+    clearPrepPolling()
     cancelPrecheckTask()
-    cancelOutlineTask()
-    cancelThemeTask()
-    cancelActiveRun()
+    cancelActiveRun(false)
     setPrecheckError('')
     precheckTokenRef.current = ''
     setLecture(null)
@@ -622,11 +644,83 @@ function App() {
   }
 
   /**
-   * 第三步「停止生成」：中断前后端任务并回到准备阶段（即开始生成前的状态），
+   * 首页历史任务卡片：按任务当前状态恢复到对应界面。
+   * - preparing：进入准备台并继续轮询大纲/主题结果；
+   * - awaiting_review：回填结果供审核；
+   * - generating：进入生成界面并重新订阅服务端进度；
+   * 只断开本地旧订阅，不通知后端取消任务。
+   */
+  async function handleResumeTask(taskId: string) {
+    if (!taskId) return
+    clearPrepPolling()
+    cancelActiveRun(false)
+    try {
+      const task = await getPreparationTask(taskId)
+      if (!task?.taskId) return
+
+      taskIdRef.current = taskId
+      if (task.sessionId) setSessionId(task.sessionId)
+      if (task.modelId) setModelId(task.modelId)
+      if (task.message) sourceMessageRef.current = task.message
+      topicRef.current = task.topic || task.outline?.topic || sourceMessageRef.current
+
+      if (task.status === 'preparing') {
+        // 大纲/主题仍在后台生成：进入准备台展示 loading，继续轮询等待结果
+        setPendingOutline([])
+        setOutlineDraft([])
+        setThreadId('')
+        setThemes([])
+        setSelectedThemeId('')
+        setOutlineStatus('loading')
+        setThemeStatus('loading')
+        setOutlineError('')
+        setThemeError('')
+        setCourseTitle(task.topic || sourceMessageRef.current)
+        setStage('prepare')
+        setPrepareStep('outline')
+        setView('prepare')
+        pollPreparationTask(taskId)
+        return
+      }
+
+      if (task.status === 'generating') {
+        // 课件仍在后台生成：回填准备台数据，进入生成界面并重新订阅进度
+        applyPreparationTask(task)
+        setStage('generate')
+        setPrepareStep('generate')
+        setWait(INITIAL_WAIT)
+        setLecture(null)
+        settledRef.current = false
+        streamModeRef.current = 'course'
+        runIdRef.current = task.runId || ''
+        const controller = new AbortController()
+        abortRef.current = controller
+        streamTaskProgress(taskId, handleEvent, controller.signal)
+          .catch(() => {
+            // 订阅断开不代表任务失败，进度仍以服务端记录为准
+          })
+          .finally(() => {
+            if (abortRef.current === controller) {
+              abortRef.current = null
+              runIdRef.current = ''
+            }
+          })
+        return
+      }
+
+      // 待审核 / 终态：回填准备台，供审核或重新生成
+      applyPreparationTask(task)
+    } catch {
+      // 详情读取失败时保持首页，轮询会在下次刷新时恢复
+    }
+  }
+
+  /**
+   * 第三步「停止生成」：显式停止当前课件生成并回到准备阶段，
    * 用户可以回到前两步继续调整，然后再次开始生成。
    */
   function handleInterruptGeneration() {
-    cancelActiveRun()
+    cancelActiveRun(true)
     setWait(INITIAL_WAIT)
     setLecture(null)
     // 旧线程的检查点里可能已经有半成品课件，下一次生成必须开新线程
@@ -673,24 +767,32 @@ function App() {
     setPendingOutline([])
     setOutlineDraft([])
     setThreadId('')
-    runOutlineStream(sourceMessageRef.current || courseTitle, 'regenerating', {
+    startPreparationTask({
+      message: sourceMessageRef.current || courseTitle,
+      taskId: taskIdRef.current || undefined,
+      scope: 'outline',
       topic,
       outlineHint: [parts.join('\n'), addedHints.join('\n')].filter(Boolean).join('\n'),
       precheckToken: precheckTokenRef.current,
-    })
+      sessionId,
+      modelId,
+    }, 'regenerating')
   }
 
   /** 主题面板「重新生成主题」：把意见与当前候选一起交给模型调整 */
   function handleRegenerateTheme(feedback: string) {
     if (!feedback) return
-    runThemeRequest(
-      {
-        message: sourceMessageRef.current || courseTitle,
-        feedback,
-        currentThemes: themes,
-      },
-      'regenerating',
-    )
+    startPreparationTask({
+      message: sourceMessageRef.current || courseTitle,
+      taskId: taskIdRef.current || undefined,
+      scope: 'theme',
+      topic: topicRef.current || courseTitle,
+      feedback,
+      currentThemes: themes,
+      precheckToken: precheckTokenRef.current,
+      sessionId,
+      modelId,
+    }, 'regenerating')
   }
 
   /**
@@ -716,7 +818,15 @@ function App() {
     setPrepareStep('generate')
 
     generateCourse(
-      { topic, catalogList: outlineList, theme, sessionId, runId, modelId },
+      {
+        topic,
+        catalogList: outlineList,
+        theme,
+        sessionId,
+        taskId: taskIdRef.current || undefined,
+        runId,
+        modelId,
+      },
       handleEvent,
       controller.signal,
     )
@@ -732,7 +842,7 @@ function App() {
         if (controller.signal.aborted || settledRef.current) return
         setWait((prev) =>
           prev.status === 'running' || prev.status === 'retrying'
-            ? { ...prev, status: 'failed', message: '连接已断开，请重新生成' }
+            ? { ...prev, message: '连接已断开，生成仍在后台继续，可在首页记录查看进度' }
             : prev,
         )
       })
@@ -756,8 +866,8 @@ function App() {
    */
   function handleRegenerateGeneration() {
     if (view !== 'prepare') return
-    // 失败事件到达时旧 SSE 可能还没断开，先兜底中断，避免两条流同时写状态
-    cancelActiveRun()
+    // 失败事件到达时旧 SSE 可能还没断开，先断开本地订阅，避免两条流同时写状态
+    cancelActiveRun(false)
     setThreadId('')
     runCourseGeneration()
   }
@@ -1096,6 +1206,7 @@ function App() {
         items={generated}
         loaded={generatedLoaded}
         onOpen={handleOpenGenerated}
+        onResumeTask={(taskId) => { void handleResumeTask(taskId) }}
         onRemove={handleRemoveGenerated}
         onRename={handleRenameGenerated}
       />

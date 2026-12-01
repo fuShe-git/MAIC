@@ -25,7 +25,7 @@ from pydantic import BaseModel
 
 from app.core.paths import user_audio_dir, user_videos_dir
 from app.core.security import get_asset_phone, get_current_phone
-from app.storage import course_db, folder_db
+from app.storage import course_db, folder_db, task_db
 from app.tools.pptExport import export_pptx
 
 logger = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ async def _render_cover(html_path: Path, cover_path: Path) -> bytes:
 
 
 def _scan_files(phone: str) -> dict:
-    """同步扫描当前用户的 videos 目录，返回课件列表（按修改时间倒序）。"""
+    """同步扫描课件文件，并合并进行中的生成任务（按创建时间倒序）。"""
     try:
         videos_dir = user_videos_dir(phone)
         videos_dir.mkdir(parents=True, exist_ok=True)
@@ -148,7 +148,45 @@ def _scan_files(phone: str) -> dict:
                 "remark": remarks.get(path.stem, ""),
                 "createdAt": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
                 "size": int(stat.st_size),
+                "kind": "course",
             })
+
+        # 任务记录：进行中的直接作为占位卡片；已完成的合并回课件卡片，避免重复展示
+        tasks = task_db.list_tasks(phone, limit=100)
+        done_by_course: dict[str, dict] = {}
+        for task in tasks:
+            status = str(task.get("status") or "")
+            course_id = str(task.get("courseId") or "")
+            result = task.get("result") or {}
+            if status in {"done", "partial"}:
+                course_id = course_id or str(result.get("courseId") or "")
+                if course_id:
+                    done_by_course[course_id] = task
+                continue
+            items.append({
+                "id": task.get("taskId") or "",
+                "fileName": "",
+                "topic": task.get("topic") or "新的生成任务",
+                "remark": "",
+                "createdAt": task.get("createdAt") or "",
+                "size": 0,
+                "kind": "task",
+                "taskId": task.get("taskId") or "",
+                "status": status,
+                "stage": task.get("stage") or "",
+                "error": task.get("error") or "",
+            })
+
+        for item in items:
+            if item.get("kind") != "course":
+                continue
+            task = done_by_course.get(str(item.get("id") or ""))
+            if not task:
+                continue
+            result = task.get("result") or {}
+            item["status"] = "partial" if result.get("partial") else "done"
+            item["taskId"] = task.get("taskId") or ""
+
         items.sort(key=lambda row: row["createdAt"], reverse=True)
         return {"total": len(items), "items": items}
     except Exception:

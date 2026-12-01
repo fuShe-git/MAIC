@@ -179,6 +179,8 @@ interface HistorySectionProps {
   loaded: boolean
   /** 打开某份课件 */
   onOpen: (course: GeneratedCourse) => void
+  /** 进行中/终态任务：回到对应界面查看进度、审核或重新生成 */
+  onResumeTask: (taskId: string) => void
   /** 删除成功：让首页把这条记录从列表里摘掉 */
   onRemove: (courseId: string) => void
   /** 改名成功：把接口返回的备注名同步回首页列表 */
@@ -190,6 +192,7 @@ export default function HistorySection({
   items,
   loaded,
   onOpen,
+  onResumeTask,
   onRemove,
   onRename,
 }: HistorySectionProps) {
@@ -620,6 +623,64 @@ export default function HistorySection({
 
   /** 课程卡片：封面 + 时间 + 标题 + 悬浮操作（移动 / 改名 / 导出 PPT / 删除） */
   function renderCourseCard(course: GeneratedCourse) {
+    // 进行中 / 已停止的任务没有课件文件，用独立占位卡片展示后台状态
+    if (course.kind === 'task') {
+      const status = course.status || ''
+      const loading = status === 'preparing' || status === 'generating'
+      const reviewable = status === 'awaiting_review'
+      // 所有任务记录都可点击进入：进行中恢复进度，待审核回填，终态可重新生成
+      const statusKey: MessageKey =
+        status === 'preparing' ? 'history.task.preparing'
+          : status === 'awaiting_review' ? 'history.task.awaitingReview'
+            : status === 'generating' ? 'history.task.generating'
+              : status === 'cancelled' ? 'history.task.cancelled'
+                : 'history.task.failed'
+      const resume = () => onResumeTask(course.taskId || course.id)
+      return (
+        <div
+          className={`history-card history-task ${loading ? 'is-loading' : ''} is-review`}
+          role="button"
+          tabIndex={0}
+          onClick={resume}
+          onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            event.preventDefault()
+            resume()
+          }}
+          title={reviewable ? t('history.task.reviewHint') : t('history.task.resumeHint')}
+        >
+          <div className="history-task-cover">
+            <span className="history-task-icon" aria-hidden="true">
+              {loading ? <SpinnerIcon /> : <ClockIcon />}
+            </span>
+          </div>
+          <div className="history-row">
+            <span className="history-date">
+              <ClockIcon />
+              {formatWhen(course.createdAt, lang, t)}
+            </span>
+            <span className="history-name">{displayName(course)}</span>
+            <span className="history-open" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M7 17 17 7m0 0h-6.4M17 7v6.4"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </span>
+          </div>
+          <div className="history-task-status">
+            {loading ? <SpinnerIcon /> : null}
+            <span>{t(statusKey)}</span>
+          </div>
+        </div>
+      )
+    }
+
     const failed = Boolean(failedCovers[course.id])
     const loadedCover = Boolean(loadedCovers[course.id])
     const position = loadOrder.get(course.id) ?? 0

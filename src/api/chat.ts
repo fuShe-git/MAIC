@@ -161,15 +161,93 @@ export function precheckInput(
 }
 
 /**
- * 通知后端取消指定 runId 的生成任务（真正停止后台跑图，而非仅断开 SSE 连接）。
- * keepalive=true 保证页面刷新/关闭时请求仍能送达。
+ * 显式停止课件生成：取消服务端后台任务，并把对应记录标为已停止。
+ * 仅在用户点击「停止生成」时调用；返回/刷新/关闭页面不走这里。
  */
-export function cancelGeneration(runId: string, keepalive = false): Promise<{ cancelled: boolean }> {
+export function cancelGeneration(
+  runId: string,
+  taskId = '',
+  keepalive = false,
+): Promise<{ cancelled: boolean }> {
   return fetchJson<{ cancelled: boolean }>(`${API_BASE}/chat/cancel`, {
     method: 'POST',
-    body: JSON.stringify({ runId }),
+    body: JSON.stringify({ runId, taskId }),
     keepalive,
   })
+}
+
+/** 准备阶段任务：大纲与主题由服务端托管，页面离开不中断。 */
+export interface PreparationRequest {
+  message: string
+  scope?: 'all' | 'outline' | 'theme'
+  taskId?: string
+  topic?: string
+  outlineHint?: string
+  precheckToken?: string
+  sessionId?: string
+  modelId?: string
+  feedback?: string
+  currentThemes?: ThemeTemplate[]
+}
+
+export interface PreparationResponse {
+  taskId: string
+  runId: string
+  status: string
+}
+
+/** 生成任务记录状态（与后端 generation_tasks.status 对齐）。 */
+export interface GenerationTask {
+  taskId: string
+  topic: string
+  message: string
+  status: 'preparing' | 'awaiting_review' | 'generating' | 'done' | 'failed' | 'cancelled' | string
+  stage: string
+  sessionId: string
+  modelId: string
+  runId: string
+  outline?: { catalogList?: OutlineModule[]; threadId?: string; topic?: string } | null
+  themes?: { themes?: ThemeTemplate[]; degraded?: boolean } | null
+  threadId: string
+  courseId: string
+  result?: Record<string, unknown> | null
+  error: string
+  createdAt: string
+  updatedAt: string
+}
+
+export function startPreparation(payload: PreparationRequest): Promise<PreparationResponse> {
+  return fetchJson<PreparationResponse>(`${API_BASE}/chat/preparation/start`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getPreparationTask(taskId: string): Promise<GenerationTask> {
+  return fetchJson<GenerationTask>(
+    `${API_BASE}/chat/preparation/${encodeURIComponent(taskId)}`,
+  )
+}
+
+export function listGenerationTasks(): Promise<{ total: number; items: GenerationTask[] }> {
+  return fetchJson<{ total: number; items: GenerationTask[] }>(`${API_BASE}/chat/tasks`)
+}
+
+/**
+ * 仅订阅已有任务的进度（服务端回放缓存事件），不启动/取消任务。
+ * 用于退出后从历史记录重新进入生成界面时恢复进度显示。
+ */
+export function streamTaskProgress(
+  taskId: string,
+  onEvent: (event: ProgressEvent) => void,
+  signal?: SseSignal,
+): Promise<void> {
+  return fetchSse<ProgressEvent>(
+    `${API_BASE}/chat/tasks/${encodeURIComponent(taskId)}/stream`,
+    onEvent,
+    // 该接口是只读订阅，后端只注册了 GET；fetchSse 默认 POST 会返回 405
+    { method: 'GET', signal },
+  )
 }
 
 /**
@@ -231,6 +309,7 @@ export interface GenerateCourseRequest {
   catalogList?: OutlineModule[]
   theme?: ThemeTemplate
   sessionId?: string
+  taskId?: string
   runId?: string
   modelId?: string
 }

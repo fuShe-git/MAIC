@@ -64,6 +64,32 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (phone, id)
     ) {_TABLE_OPTIONS}
     """,
+    # 生成任务记录：大纲/主题准备与课件生成由服务端托管，页面离开不中断。
+    # 一条任务贯穿「准备 → 待审核 → 生成 → 完成」；完成后用 course_id 关联落盘课件。
+    f"""
+    CREATE TABLE IF NOT EXISTS generation_tasks (
+        id           VARCHAR(64)  NOT NULL,
+        phone        VARCHAR(20)  NOT NULL DEFAULT '',
+        topic        VARCHAR(512) NOT NULL DEFAULT '',
+        message      LONGTEXT     NULL,
+        status       VARCHAR(24)  NOT NULL DEFAULT 'preparing',
+        stage        VARCHAR(24)  NOT NULL DEFAULT 'outline_theme',
+        session_id   VARCHAR(64)  NOT NULL DEFAULT '',
+        model_id     VARCHAR(128) NOT NULL DEFAULT '',
+        run_id       VARCHAR(64)  NOT NULL DEFAULT '',
+        outline_json LONGTEXT     NULL,
+        themes_json  LONGTEXT     NULL,
+        thread_id    VARCHAR(64)  NOT NULL DEFAULT '',
+        course_id    VARCHAR(64)  NOT NULL DEFAULT '',
+        result_json  LONGTEXT     NULL,
+        error        VARCHAR(512) NOT NULL DEFAULT '',
+        created_at   VARCHAR(32)  NOT NULL DEFAULT '',
+        updated_at   VARCHAR(32)  NOT NULL DEFAULT '',
+        PRIMARY KEY (phone, id),
+        KEY idx_generation_tasks_phone_created (phone, created_at),
+        KEY idx_generation_tasks_phone_status (phone, status)
+    ) {_TABLE_OPTIONS}
+    """,
     f"""
     CREATE TABLE IF NOT EXISTS folders (
         id         VARCHAR(64)  NOT NULL,
@@ -429,6 +455,18 @@ def _migrate_primary_keys(conn: Connection) -> None:
 def _migrate_indexes(conn: Connection) -> None:
     """补齐按手机号查询 / 排序需要的索引。"""
     _ensure_index(conn, "courses", "idx_courses_phone_created", ("phone", "created_at"))
+    _ensure_index(
+        conn,
+        "generation_tasks",
+        "idx_generation_tasks_phone_created",
+        ("phone", "created_at"),
+    )
+    _ensure_index(
+        conn,
+        "generation_tasks",
+        "idx_generation_tasks_phone_status",
+        ("phone", "status"),
+    )
     _ensure_index(conn, "folders", "idx_folders_phone_created", ("phone", "created_at"))
     _ensure_index(
         conn,

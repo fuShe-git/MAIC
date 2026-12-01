@@ -106,6 +106,13 @@ export const zh = {
 
   'history.title': '我的课堂',
   'history.loading': '加载中…',
+  'history.task.preparing': '大纲和主题生成中',
+  'history.task.awaitingReview': '待审核后生成',
+  'history.task.generating': '课件生成中',
+  'history.task.failed': '生成失败',
+  'history.task.cancelled': '已停止生成',
+  'history.task.reviewHint': '点击继续审核并生成',
+  'history.task.resumeHint': '点击进入，继续查看生成进度',
   'history.empty': '暂无生成记录',
   'history.noMatch': '没有匹配的课堂',
   'history.open': '继续学习',

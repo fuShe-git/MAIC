@@ -3,18 +3,24 @@ import type { SseSignal } from './http'
 
 /** videos 目录中的一份生成课件（由后端扫描落盘文件得到） */
 export interface GeneratedCourse {
-  /** 文件名去掉扩展名，作为稳定 id */
+  /** 文件名去掉扩展名；进行中任务用 taskId 作为稳定 id */
   id: string
-  /** 落盘文件名（含 .html），用于拼 HTML 访问地址 */
+  /** 落盘文件名（含 .html）；进行中任务为空串 */
   fileName: string
-  /** 课件标题，取 HTML 的 <title> */
+  /** 课件标题；进行中任务取任务主题 */
   topic: string
   /** 用户自定义备注名；空串表示未改名，展示时回退 topic */
   remark?: string
-  /** 文件修改时间（ISO 字符串） */
+  /** 文件修改时间 / 任务创建时间（ISO 字符串） */
   createdAt: string
-  /** 文件字节数 */
+  /** 文件字节数；进行中任务为 0 */
   size: number
+  /** course=已完成课件；task=进行中/已停止的生成记录 */
+  kind?: 'course' | 'task'
+  taskId?: string
+  status?: string
+  stage?: string
+  error?: string
 }
 
 export interface GeneratedListResponse {
