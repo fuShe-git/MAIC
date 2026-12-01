@@ -20,3 +20,9 @@ imageio-ffmpeg>=0.4
 python-pptx>=1.0
 # 业务数据库（MySQL 5.7 / 8.0+）驱动，纯 Python 实现，免编译
 PyMySQL>=1.1
+# 登录鉴权：JWT（无状态令牌）签发与校验
+PyJWT>=2.8
+# 密码哈希：bcrypt 自带盐值，慢哈希抗暴力破解
+bcrypt>=4.1
+# 短信验证码：阿里云号码认证服务（短信认证）SDK，支持个人免资质赠送签名/模板
+alibabacloud-dypnsapi20170525>=2.0.0

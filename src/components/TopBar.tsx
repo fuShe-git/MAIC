@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useAuth } from '../context/auth'
 import { useI18n } from '../i18n/context'
 import { useTheme } from '../theme/context'
 import type { ThemeMode } from '../theme/context'
@@ -59,15 +60,37 @@ function GearIcon() {
   )
 }
 
+/** 退出：门框 + 向右箭头 */
+function LogoutIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M15 4.5h2.6A2.4 2.4 0 0 1 20 6.9v10.2a2.4 2.4 0 0 1-2.4 2.4H15"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+      />
+      <path
+        d="M10 8.3 13.7 12 10 15.7M13.7 12H4.5"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 interface TopBarProps {
   /** 打开设置弹窗 */
   onOpenSettings: () => void
 }
 
-/** 首页右上角工具栏：语言切换 / 主题下拉 / 设置入口 */
+/** 首页右上角工具栏：语言切换 / 主题下拉 / 设置入口 / 退出登录 */
 export default function TopBar({ onOpenSettings }: TopBarProps) {
   const { lang, toggleLang, t } = useI18n()
   const { mode, resolved, setMode } = useTheme()
+  const { user, logout } = useAuth()
   const [menuOpen, setMenuOpen] = useState(false)
   // 节流拦截等轻提示（自动消失）
   const [toast, setToast] = useState('')
@@ -140,6 +163,16 @@ export default function TopBar({ onOpenSettings }: TopBarProps) {
           aria-label={t('topbar.settings')}
         >
           <GearIcon />
+        </button>
+        <span className="topbar-divider" aria-hidden="true" />
+        <button
+          className="topbar-btn topbar-user"
+          type="button"
+          onClick={logout}
+          title={`${t('auth.logout')}${user?.nickname ? ` · ${user.nickname}` : ''}`}
+          aria-label={t('auth.logout')}
+        >
+          <LogoutIcon />
         </button>
       </div>
 

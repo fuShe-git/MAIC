@@ -6,6 +6,7 @@
 from app.storage import embedding_db  # noqa: F401  （向量化配置持久化，按需 from app.storage import embedding_db）
 from app.storage import folder_db  # noqa: F401  （文件夹持久化模块，按需 from app.storage import folder_db）
 from app.storage import llm_config_db  # noqa: F401  （大模型配置持久化，按需 from app.storage import llm_config_db）
+from app.storage import user_db  # noqa: F401  （用户与短信验证码持久化，按需 from app.storage import user_db）
 from app.storage.course_db import (
     delete_course,
     get_course,
@@ -29,4 +30,5 @@ __all__ = [
     "folder_db",
     "llm_config_db",
     "embedding_db",
+    "user_db",
 ]

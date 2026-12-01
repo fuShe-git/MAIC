@@ -45,6 +45,32 @@ class Settings(BaseSettings):
     # 允许跨域的来源，多个用英文逗号分隔
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # ---------- 用户登录与鉴权 ----------
+    # JWT（JSON Web Token）签名密钥：只从环境变量/.env 读取，不要写进代码。
+    # 留空时使用进程级临时密钥（重启后所有登录态失效），并打印警告。
+    jwt_secret: str = ""
+    # token 有效天数（与前端本地保存时长保持一致）
+    jwt_expire_days: int = 7
+    jwt_algorithm: str = "HS256"
+
+    # ---------- 短信验证码（阿里云短信服务） ----------
+    sms_provider: str = "aliyun"
+    aliyun_sms_access_key_id: str = ""
+    aliyun_sms_access_key_secret: str = ""
+    aliyun_sms_sign_name: str = ""
+    aliyun_sms_template_code: str = ""
+    aliyun_sms_region: str = "cn-hangzhou"
+    # 验证码有效期（分钟）
+    sms_code_ttl_minutes: int = 5
+    # 同一手机号两次发送的最小间隔（秒），防短信轰炸
+    sms_resend_interval_seconds: int = 60
+    # 同一手机号 24 小时内的发送上限
+    sms_daily_limit_per_phone: int = 10
+    # 单个验证码允许输错的次数，超过即作废
+    sms_max_verify_attempts: int = 5
+    # 调试模式：短信服务未配置时接口直接回传验证码（仅本地开发，生产必须关闭）
+    sms_debug_code: bool = False
+
     # 讨论：课件上下文字符预算（Token 是模型处理文本的基本单位，限制长度可控制费用与延迟）
     discussion_context_chars: int = 16000
     # 讨论：随请求携带的最近对话轮数
@@ -58,6 +84,11 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """把逗号分隔的字符串拆成列表，并去掉空白项。"""
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def sms_debug_enabled(self) -> bool:
+        """调试模式是否可用：显式开关或 DEBUG=true 时生效。"""
+        return bool(self.sms_debug_code or self.debug)
 
 
 @lru_cache

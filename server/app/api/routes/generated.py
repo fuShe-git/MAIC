@@ -29,6 +29,10 @@ from app.tools.pptExport import export_pptx
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/generated", tags=["generated"])
+# 资源路由：iframe / <video> / <img> 直接引用这些地址，浏览器无法附带 Authorization 头，
+# 因此保持匿名可访问（文件名是 32 位随机 hex，不可枚举）；
+# 列表、改名、删除、导出等管理操作仍挂在受保护的 router 上。
+asset_router = APIRouter(prefix="/generated", tags=["generated"])
 
 # 封面缓存目录：放在 videos 的隐藏子目录里，扫描 *.html 时不会误把它当课件
 COVERS_DIR = VIDEOS_DIR / ".covers"
@@ -160,7 +164,7 @@ async def list_generated_files():
     return await asyncio.to_thread(_scan_files)
 
 
-@router.get("/files/{file_name}/html", response_class=HTMLResponse)
+@asset_router.get("/files/{file_name}/html", response_class=HTMLResponse)
 async def get_generated_html(file_name: str):
     """返回课件 HTML 文本；非法文件名 400、文件缺失 404。"""
     if not _FILE_NAME_RE.match(file_name):
@@ -178,7 +182,7 @@ async def get_generated_html(file_name: str):
     return HTMLResponse(content)
 
 
-@router.get("/files/{file_name}/cover")
+@asset_router.get("/files/{file_name}/cover")
 async def get_generated_cover(file_name: str):
     """课件首屏封面 PNG：首次请求现场渲染并缓存，之后直接命中缓存。"""
     if not _FILE_NAME_RE.match(file_name):
@@ -301,7 +305,7 @@ async def delete_generated_file(file_name: str):
     return {"deleted": True, "id": html_path.stem}
 
 
-@router.get("/files/{file_name}/media")
+@asset_router.get("/files/{file_name}/media")
 async def get_generated_media(file_name: str):
     """返回生成的 mp3/mp4；文件名白名单 + 目录限定，避免任意文件读取。"""
     if not _MEDIA_NAME_RE.match(file_name):

@@ -120,6 +120,39 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         CONSTRAINT chk_embedding_single CHECK (id = 1)
     ) {_TABLE_OPTIONS}
     """,
+    # 用户表：手机号全局唯一作为登录账号；密码只存 bcrypt 哈希，绝不落明文
+    f"""
+    CREATE TABLE IF NOT EXISTS users (
+        id            VARCHAR(64)  NOT NULL,
+        phone         VARCHAR(20)  NOT NULL,
+        password_hash VARCHAR(255) NOT NULL DEFAULT '',
+        nickname      VARCHAR(64)  NOT NULL DEFAULT '',
+        status        VARCHAR(16)  NOT NULL DEFAULT 'active',
+        created_at    VARCHAR(32)  NOT NULL DEFAULT '',
+        updated_at    VARCHAR(32)  NOT NULL DEFAULT '',
+        last_login_at VARCHAR(32)  NOT NULL DEFAULT '',
+        PRIMARY KEY (id),
+        UNIQUE KEY uniq_users_phone (phone),
+        KEY idx_users_created (created_at)
+    ) {_TABLE_OPTIONS}
+    """,
+    # 短信验证码：按手机号 + 场景（register / login）记录；
+    # consumed 标记已使用，attempts 记录输错次数，过期判断在应用层做（时间统一 ISO 字符串）。
+    f"""
+    CREATE TABLE IF NOT EXISTS sms_codes (
+        id         BIGINT      NOT NULL AUTO_INCREMENT,
+        phone      VARCHAR(20) NOT NULL,
+        scene      VARCHAR(16) NOT NULL DEFAULT 'login',
+        code       VARCHAR(8)  NOT NULL DEFAULT '',
+        attempts   INT         NOT NULL DEFAULT 0,
+        consumed   TINYINT     NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        expires_at VARCHAR(32) NOT NULL DEFAULT '',
+        PRIMARY KEY (id),
+        KEY idx_sms_codes_phone_scene (phone, scene, created_at),
+        KEY idx_sms_codes_expires (expires_at)
+    ) {_TABLE_OPTIONS}
+    """,
 )
 
 
