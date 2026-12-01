@@ -1,7 +1,7 @@
 /* 首页右上角工具栏：胶囊容器 + 图标按钮 + 主题下拉 */
 .topbar {
   position: fixed;
-  top: 22px;
+  top: 11px;
   right: 24px;
   z-index: 40;
   display: flex;
@@ -159,7 +159,7 @@
 
 @media (max-width: 640px) {
   .topbar {
-    top: 14px;
+    top: 11px;
     right: 14px;
   }
 }

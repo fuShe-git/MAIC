@@ -16,6 +16,7 @@ import GeneratingView from './components/GeneratingView'
 import type { WaitStatus } from './components/GeneratingView'
 import HistorySection from './components/HistorySection'
 import SettingsModal from './components/SettingsModal'
+import SiteHeader from './components/SiteHeader'
 import TopBar from './components/TopBar'
 import { useI18n } from './i18n/context'
 import { EXAMPLES } from './i18n/messages'
@@ -942,6 +943,7 @@ function App() {
 
   return (
     <div className="page">
+      <SiteHeader />
       <TopBar onOpenSettings={() => setSettingsOpen(true)} />
 
       <header className="brand">

@@ -5,6 +5,10 @@ export const zh = {
   'common.cancel': '取消',
   'common.confirm': '确定',
 
+  'header.home': '首页',
+  'header.tagline': '智能课堂',
+  'header.navAria': '主导航',
+
   'auth.brandName': 'MAIC 智能课堂',
   'auth.tagline': '把任何主题，变成一堂好课',
   'auth.brandDesc': '描述你想学的内容，MAIC 自动规划大纲、生成课件并配上语音讲解。登录后保存你的课堂记录。',

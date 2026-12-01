@@ -7,6 +7,10 @@ export const en: Record<MessageKey, string> = {
   'common.cancel': 'Cancel',
   'common.confirm': 'OK',
 
+  'header.home': 'Home',
+  'header.tagline': 'Classroom',
+  'header.navAria': 'Main navigation',
+
   'auth.brandName': 'MAIC Classroom',
   'auth.tagline': 'Turn any topic into a great lesson',
   'auth.brandDesc':

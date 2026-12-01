@@ -3,7 +3,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 56px 24px 96px;
+  padding: 88px 24px 96px;
   background: var(--page-bg);
   transition: background 0.2s ease;
 }
@@ -426,7 +426,7 @@
 
 @media (max-width: 640px) {
   .page {
-    padding: 36px 16px 64px;
+    padding: 76px 16px 64px;
   }
 
   .brand-row {

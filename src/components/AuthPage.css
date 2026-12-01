@@ -91,8 +91,8 @@
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: 1.05fr 0.95fr;
-  gap: 64px;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 48px;
   align-items: center;
   width: min(1080px, 100%);
   animation: auth-rise 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -141,6 +141,7 @@
   font-weight: 700;
   line-height: 1.14;
   letter-spacing: -0.01em;
+  white-space: nowrap;
   background: var(--brand-gradient);
   -webkit-background-clip: text;
   background-clip: text;
@@ -521,6 +522,10 @@ html[data-theme='light'] .auth-alert.is-notice {
 
   .auth-brand {
     text-align: center;
+  }
+
+  .auth-tagline {
+    white-space: normal;
   }
 
   .auth-logo {
