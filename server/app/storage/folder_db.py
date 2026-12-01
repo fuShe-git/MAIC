@@ -18,13 +18,15 @@ from app.storage.mysql_db import Connection, open_connection
 logger = logging.getLogger(__name__)
 
 
-def _folder_rows(conn: Connection) -> list[dict]:
-    """读出全部文件夹并按课程顺序组装 courseIds。"""
+def _folder_rows(conn: Connection, phone: str) -> list[dict]:
+    """读出当前用户的全部文件夹并按课程顺序组装 courseIds。"""
     rows = conn.execute(
-        "SELECT * FROM folders ORDER BY created_at DESC, id DESC"
+        "SELECT * FROM folders WHERE phone = %s ORDER BY created_at DESC, id DESC",
+        (phone,),
     ).fetchall()
     links = conn.execute(
-        "SELECT folder_id, course_id FROM folder_courses ORDER BY sort_order"
+        "SELECT folder_id, course_id FROM folder_courses WHERE phone = %s ORDER BY sort_order",
+        (phone,),
     ).fetchall()
 
     courses: dict[str, list[str]] = {}
@@ -42,14 +44,20 @@ def _folder_rows(conn: Connection) -> list[dict]:
     ]
 
 
-def _get_folder(conn: Connection, folder_id: str) -> Optional[dict]:
-    """按 id 取单个文件夹（含 courseIds）；不存在返回 None。"""
-    row = conn.execute("SELECT * FROM folders WHERE id = %s", (folder_id,)).fetchone()
+def _get_folder(conn: Connection, phone: str, folder_id: str) -> Optional[dict]:
+    """按 id 取当前用户的单个文件夹（含 courseIds）；不存在返回 None。"""
+    row = conn.execute(
+        "SELECT * FROM folders WHERE phone = %s AND id = %s", (phone, folder_id)
+    ).fetchone()
     if not row:
         return None
     links = conn.execute(
-        "SELECT course_id FROM folder_courses WHERE folder_id = %s ORDER BY sort_order",
-        (folder_id,),
+        """
+        SELECT course_id FROM folder_courses
+         WHERE phone = %s AND folder_id = %s
+         ORDER BY sort_order
+        """,
+        (phone, folder_id),
     ).fetchall()
     return {
         "id": row["id"],
@@ -59,66 +67,73 @@ def _get_folder(conn: Connection, folder_id: str) -> Optional[dict]:
     }
 
 
-def list_folders() -> dict:
-    """列出全部文件夹（新建的在前）。"""
+def list_folders(phone: str) -> dict:
+    """列出当前用户的全部文件夹（新建的在前）。"""
     try:
         with open_connection() as conn:
-            items = _folder_rows(conn)
+            items = _folder_rows(conn, phone)
         return {"items": items}
     except Exception:
         logger.warning("文件夹列表读取失败", exc_info=True)
         return {"items": []}
 
 
-def create_folder(name: str, course_ids: Optional[list[str]] = None) -> Optional[dict]:
+def create_folder(
+    phone: str, name: str, course_ids: Optional[list[str]] = None
+) -> Optional[dict]:
     """新建文件夹；可同时把若干课程移进去（会先从别的文件夹摘掉）。"""
     folder_id = uuid4().hex
     created_at = datetime.now().isoformat(timespec="microseconds")
     try:
         with open_connection() as conn:
             conn.execute(
-                "INSERT INTO folders (id, name, created_at) VALUES (%s, %s, %s)",
-                (folder_id, name, created_at),
+                "INSERT INTO folders (phone, id, name, created_at) VALUES (%s, %s, %s, %s)",
+                (phone, folder_id, name, created_at),
             )
             for course_id in course_ids or []:
                 if not course_id:
                     continue
                 conn.execute(
-                    "DELETE FROM folder_courses WHERE course_id = %s", (course_id,)
+                    "DELETE FROM folder_courses WHERE phone = %s AND course_id = %s",
+                    (phone, course_id),
                 )
                 conn.execute(
-                    "INSERT INTO folder_courses (folder_id, course_id) VALUES (%s, %s)",
-                    (folder_id, course_id),
+                    "INSERT INTO folder_courses (phone, folder_id, course_id) VALUES (%s, %s, %s)",
+                    (phone, folder_id, course_id),
                 )
-            return _get_folder(conn, folder_id)
+            return _get_folder(conn, phone, folder_id)
     except Exception:
         logger.warning("文件夹创建失败：%s", name, exc_info=True)
         return None
 
 
-def rename_folder(folder_id: str, name: str) -> Optional[dict]:
-    """重命名文件夹；不存在返回 None。"""
+def rename_folder(phone: str, folder_id: str, name: str) -> Optional[dict]:
+    """重命名当前用户的文件夹；不存在返回 None。"""
     try:
         with open_connection() as conn:
             cursor = conn.execute(
-                "UPDATE folders SET name = %s WHERE id = %s", (name, folder_id)
+                "UPDATE folders SET name = %s WHERE phone = %s AND id = %s",
+                (name, phone, folder_id),
             )
             if cursor.rowcount <= 0:
                 return None
-            return _get_folder(conn, folder_id)
+            return _get_folder(conn, phone, folder_id)
     except Exception:
         logger.warning("文件夹重命名失败：%s", folder_id, exc_info=True)
         return None
 
 
-def delete_folder(folder_id: str) -> bool:
-    """只删文件夹本身（课程回到未分组），返回是否真的删掉了。"""
+def delete_folder(phone: str, folder_id: str) -> bool:
+    """只删当前用户的文件夹本身（课程回到未分组），返回是否真的删掉了。"""
     try:
         with open_connection() as conn:
-            cursor = conn.execute("DELETE FROM folders WHERE id = %s", (folder_id,))
+            cursor = conn.execute(
+                "DELETE FROM folders WHERE phone = %s AND id = %s", (phone, folder_id)
+            )
             removed = cursor.rowcount > 0
             conn.execute(
-                "DELETE FROM folder_courses WHERE folder_id = %s", (folder_id,)
+                "DELETE FROM folder_courses WHERE phone = %s AND folder_id = %s",
+                (phone, folder_id),
             )
         return removed
     except Exception:
@@ -126,22 +141,26 @@ def delete_folder(folder_id: str) -> bool:
         return False
 
 
-def assign_course(course_id: str, folder_id: str) -> bool:
-    """设置课程所属文件夹；folder_id 为空表示移出（回到未分组）。"""
+def assign_course(phone: str, course_id: str, folder_id: str) -> bool:
+    """设置当前用户课程所属文件夹；folder_id 为空表示移出（回到未分组）。"""
     try:
         with open_connection() as conn:
             # 先校验目标文件夹存在，避免「目标不存在却把原归属删了」
             if folder_id:
                 exists = conn.execute(
-                    "SELECT 1 FROM folders WHERE id = %s", (folder_id,)
+                    "SELECT 1 FROM folders WHERE phone = %s AND id = %s",
+                    (phone, folder_id),
                 ).fetchone()
                 if not exists:
                     return False
-            conn.execute("DELETE FROM folder_courses WHERE course_id = %s", (course_id,))
+            conn.execute(
+                "DELETE FROM folder_courses WHERE phone = %s AND course_id = %s",
+                (phone, course_id),
+            )
             if folder_id:
                 conn.execute(
-                    "INSERT INTO folder_courses (folder_id, course_id) VALUES (%s, %s)",
-                    (folder_id, course_id),
+                    "INSERT INTO folder_courses (phone, folder_id, course_id) VALUES (%s, %s, %s)",
+                    (phone, folder_id, course_id),
                 )
         return True
     except Exception:
@@ -149,11 +168,14 @@ def assign_course(course_id: str, folder_id: str) -> bool:
         return False
 
 
-def remove_course(course_id: str) -> bool:
-    """把课程从所有文件夹里摘掉（课件被删除时清理用）。"""
+def remove_course(phone: str, course_id: str) -> bool:
+    """把当前用户的课程从所有文件夹里摘掉（课件被删除时清理用）。"""
     try:
         with open_connection() as conn:
-            conn.execute("DELETE FROM folder_courses WHERE course_id = %s", (course_id,))
+            conn.execute(
+                "DELETE FROM folder_courses WHERE phone = %s AND course_id = %s",
+                (phone, course_id),
+            )
         return True
     except Exception:
         logger.warning("课程归类清理失败：%s", course_id, exc_info=True)

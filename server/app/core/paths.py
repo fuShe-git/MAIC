@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from app.core.config import get_settings
+from app.core.ownership import phone_segment, require_phone
 
 _DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "outputs"
 
@@ -23,6 +24,26 @@ def resolve_output_dir() -> Path:
 OUTPUT_DIR = resolve_output_dir()
 VIDEOS_DIR = OUTPUT_DIR / "videos"
 AUDIO_DIR = OUTPUT_DIR / "audio"
+
+
+def user_videos_dir(phone: str) -> Path:
+    """某个用户的课件 HTML 目录：outputs/videos/<手机号>。"""
+    return VIDEOS_DIR / phone_segment(require_phone(phone))
+
+
+def user_audio_dir(phone: str) -> Path:
+    """某个用户的中间音频目录：outputs/audio/<手机号>。"""
+    return AUDIO_DIR / phone_segment(require_phone(phone))
+
+
+def user_covers_dir(phone: str) -> Path:
+    """课件封面缓存目录：放在该用户 videos 的隐藏子目录里。"""
+    return user_videos_dir(phone) / ".covers"
+
+
+def user_pptx_dir(phone: str) -> Path:
+    """PPTX 历史缓存目录；已停用缓存，仅用于清理旧版本残留。"""
+    return user_videos_dir(phone) / ".pptx"
 
 
 def api_prefix() -> str:

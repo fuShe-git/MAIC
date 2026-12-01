@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from app.agent.nodes import OUTPUT_DIR, _emit, localized
+from app.agent.nodes import _emit, localized
 from app.agent.sessions import get_snapshot, save_snapshot, update_snapshot
+from app.core.paths import user_videos_dir
 from app.storage import course_db
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
 
@@ -298,13 +299,14 @@ async def assemble_agent(state: dict) -> dict:
     quiz_list = list(state.get("quizList") or [])
     intent = str(state.get("intent") or "new_lecture")
     session_id = state.get("sessionId") or ""
+    phone = str(state.get("phone") or "").strip()
     theme = state.get("selectedTheme") or {}
 
     _emit("assemble", "start", total=len(pages), message="正在组装课件…")
 
     # quiz_only：优先追加到历史课件，其次生成独立测验页
     if intent == "quiz_only":
-        result = await _assemble_quiz_only(topic, quiz_list, session_id, theme)
+        result = await _assemble_quiz_only(phone, topic, quiz_list, session_id, theme)
         _emit("assemble", "done", message="课件组装完成")
         return result
 
@@ -313,7 +315,7 @@ async def assemble_agent(state: dict) -> dict:
         _emit("assemble", "done", message="没有可组装的页面")
         return {"courseHtml": "", "videoUrl": "", "stageDone": {"assemble": True}}
 
-    video_dir = OUTPUT_DIR / "videos"
+    video_dir = user_videos_dir(phone)
     video_dir.mkdir(parents=True, exist_ok=True)
     uid = uuid4().hex
 
@@ -322,13 +324,14 @@ async def assemble_agent(state: dict) -> dict:
     course_html = _append_quiz_section(course_html, _quiz_section(quiz_list))
     course_path = video_dir / f"{uid}.html"
     course_path.write_text(course_html, encoding="utf-8")
-    cleanup_audio_outputs()
+    cleanup_audio_outputs(phone)
     _emit("assemble", "done", message="课件组装完成")
 
     # 2. 写资产库快照（to_thread 包裹同步 MySQL 调用）；失败页非空标记 partial
     failed = list(state.get("failedPages") or [])
     status = "partial" if failed else "done"
     await _save_course_record(
+        phone,
         course_id=uid,
         topic=topic,
         status=status,
@@ -340,6 +343,7 @@ async def assemble_agent(state: dict) -> dict:
         quiz_list=quiz_list,
     )
     save_snapshot(
+        phone,
         session_id,
         {
             "topic": topic,
@@ -385,12 +389,16 @@ async def assemble_agent(state: dict) -> dict:
 
 
 async def _assemble_quiz_only(
-    topic: str, quiz_list: list[dict], session_id: str, theme: Optional[dict] = None
+    phone: str,
+    topic: str,
+    quiz_list: list[dict],
+    session_id: str,
+    theme: Optional[dict] = None,
 ) -> dict:
     """quiz_only 产物（R6）：追加历史课件或生成独立测验页。"""
-    snapshot = get_snapshot(session_id)
+    snapshot = get_snapshot(phone, session_id)
     quiz_html = _quiz_section(quiz_list)
-    video_dir = OUTPUT_DIR / "videos"
+    video_dir = user_videos_dir(phone)
     video_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. 有历史课件：测验片段追加进原 HTML 文件，更新同一条 DB 记录
@@ -401,6 +409,7 @@ async def _assemble_quiz_only(
             course_path.write_text(_append_quiz_section(original, quiz_html), encoding="utf-8")
             merged_quiz = list(snapshot.get("quizList") or []) + list(quiz_list)
             await _save_course_record(
+                phone,
                 course_id=str(snapshot["courseId"]),
                 topic=str(snapshot.get("topic") or topic),
                 status="done",
@@ -411,7 +420,7 @@ async def _assemble_quiz_only(
                 audio_list=snapshot.get("audioList") or [],
                 quiz_list=merged_quiz,
             )
-            update_snapshot(session_id, quizList=merged_quiz)
+            update_snapshot(phone, session_id, quizList=merged_quiz)
             return {
                 "courseHtml": str(course_path),
                 "videoUrl": "",
@@ -426,6 +435,7 @@ async def _assemble_quiz_only(
     course_path = video_dir / f"{uid}.html"
     course_path.write_text(course_html, encoding="utf-8")
     await _save_course_record(
+        phone,
         course_id=uid,
         topic=f"{topic} · {localized('课后测验', 'Practice quiz')}",
         status="done",
@@ -437,6 +447,7 @@ async def _assemble_quiz_only(
         quiz_list=quiz_list,
     )
     save_snapshot(
+        phone,
         session_id,
         {
             "topic": topic,
@@ -451,12 +462,12 @@ async def _assemble_quiz_only(
     return {"courseHtml": str(course_path), "videoUrl": "", "stageDone": {"assemble": True}}
 
 
-async def _save_course_record(**fields) -> None:
-    """写课件资产库（to_thread 包裹同步 MySQL 调用），异常只记日志。"""
+async def _save_course_record(phone: str, **fields) -> None:
+    """写当前用户的课件资产库（to_thread 包裹同步 MySQL 调用），异常只记日志。"""
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         await asyncio.to_thread(
-            lambda: course_db.save_course(created_at=created_at, **fields)
+            lambda: course_db.save_course(phone, created_at=created_at, **fields)
         )
     except Exception:
         logger.warning("课件资产落库失败", exc_info=True)

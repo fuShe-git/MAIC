@@ -25,11 +25,12 @@ async def research_agent(state: dict) -> dict:
     if not queries:
         queries = [topic]
 
+    phone = str(state.get("phone") or "").strip()
     docs: list[str] = []
     if await _is_sanguosha_topic(topic):
         # 多查询逐个检索，结果统一去重（_merge_unique reducer 兜底再保一层）
         for query in queries:
-            hits = await _search_sanguosha_docs(query)
+            hits = await _search_sanguosha_docs(query, phone)
             for doc in hits:
                 if doc not in docs:
                     docs.append(doc)

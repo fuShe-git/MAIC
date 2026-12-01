@@ -149,6 +149,7 @@ class SimpleState(TypedDict, total=False):
     # ── v4 新增：标量字段（LastValue）──
     history: list[dict]      # 多轮会话历史 [{role, content}]（20 条裁剪）
     sessionId: str           # 会话 id，多轮与快照的键
+    phone: str               # 登录手机号，数据与产物目录的归属键
     intent: str              # new_lecture | continue | revise_page | quiz_only | chat
     reviseInds: list[int]    # revise_page 意图下要定向改写的模块 ind
     outlineHint: str         # 重生成大纲时用户对大纲的补充要求（如新增页面）

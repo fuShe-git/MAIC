@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -37,7 +37,6 @@ from app.agent.agents.safety_agent import check_text
 from app.agent.agents.theme_agent import generate_theme_templates
 from app.agent.graph import is_interrupted, resume_classroom, run_classroom, start_classroom
 from app.agent.nodes import (
-    OUTPUT_DIR,
     _build_page,
     _clean_script,
     _emit,
@@ -46,7 +45,9 @@ from app.agent.nodes import (
     localized,
     set_progress_emitter,
 )
-from app.core.paths import artifact_url
+from app.core.paths import artifact_url, user_audio_dir, user_videos_dir
+from app.core.security import get_current_phone
+from app.core.user_context import reset_current_phone, set_current_phone
 from app.storage import course_db
 from app.tools.audioCreate import tts_save
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
@@ -67,7 +68,7 @@ def _friendly_error_message(exc: BaseException) -> str:
     return text or exc.__class__.__name__
 
 
-def _request_lang(payload) -> str:
+def _request_lang(payload, phone: str) -> str:
     """从各请求体推断输出语言：用户原话 / 主题优先，其次大纲文本与会话主题。"""
     text = str(getattr(payload, "message", "") or "")
     text = text or str(getattr(payload, "topic", "") or "")
@@ -76,29 +77,34 @@ def _request_lang(payload) -> str:
     if not text:
         session_id = str(getattr(payload, "sessionId", "") or "")
         if session_id:
-            text = str((sessions.get_snapshot(session_id) or {}).get("topic") or "")
+            text = str((sessions.get_snapshot(phone, session_id) or {}).get("topic") or "")
     return detect_output_lang(text)
 
 
-# ── 生成任务注册表：runId → 后台 asyncio.Task ────────────────────────────────
+# ── 生成任务注册表：「手机号 + runId」→ 后台 asyncio.Task ─────────────────────
 # 前端中断/返回/刷新时先用 runId 调 /chat/cancel 主动 cancel 任务；
 # 同时 SSE 生成器 finally 也会兜底 cancel，避免前端只 abort 连接而漏取消。
 _running_tasks: dict[str, asyncio.Task] = {}
 
 
-def _register_task(run_id: str, task: asyncio.Task) -> None:
+def _task_key(phone: str, run_id: str) -> str:
+    return f"{phone}::{run_id}"
+
+
+def _register_task(phone: str, run_id: str, task: asyncio.Task) -> None:
     if run_id:
-        _running_tasks[run_id] = task
+        _running_tasks[_task_key(phone, run_id)] = task
 
 
-def _forget_task(run_id: str, task: asyncio.Task) -> None:
-    if run_id and _running_tasks.get(run_id) is task:
-        _running_tasks.pop(run_id, None)
+def _forget_task(phone: str, run_id: str, task: asyncio.Task) -> None:
+    key = _task_key(phone, run_id)
+    if run_id and _running_tasks.get(key) is task:
+        _running_tasks.pop(key, None)
 
 
-def _cancel_task(run_id: str) -> bool:
-    """按 runId 取消正在执行的生成任务；返回是否命中一个仍在运行的任务。"""
-    task = _running_tasks.get(run_id)
+def _cancel_task(phone: str, run_id: str) -> bool:
+    """按「手机号 + runId」取消正在执行的生成任务；返回是否命中。"""
+    task = _running_tasks.get(_task_key(phone, run_id))
     if task and not task.done():
         task.cancel()
         return True
@@ -206,11 +212,14 @@ class CancelRequest(BaseModel):
 
 # ── POST /chat/precheck：进入生成页前做输入违规 + 是否有讲解主题校验 ────────
 @router.post("/chat/precheck")
-async def chat_precheck(payload: PrecheckRequest) -> PrecheckResponse:
+async def chat_precheck(
+    payload: PrecheckRequest,
+    phone: str = Depends(get_current_phone),
+) -> PrecheckResponse:
     """轻量预检：只跑输入审核与意图分析，不生成大纲、不生成样式。"""
     message = (payload.message or "").strip()
     session_id = (payload.sessionId or "").strip()
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
     llm_token = set_llm_config(model_config)
     lang_token = set_output_lang(detect_output_lang(message))
     try:
@@ -234,7 +243,7 @@ async def chat_precheck(payload: PrecheckRequest) -> PrecheckResponse:
         result = await intent_agent(
             {
                 "userIssue": message,
-                "history": sessions.get_history(session_id),
+                "history": sessions.get_history(phone, session_id),
                 "strictTopic": True,
             }
         )
@@ -257,7 +266,7 @@ async def chat_precheck(payload: PrecheckRequest) -> PrecheckResponse:
                 ),
             )
 
-        token = sessions.save_precheck(session_id, message, topic)
+        token = sessions.save_precheck(phone, session_id, message, topic)
         return PrecheckResponse(ok=True, topic=topic, token=token)
     except Exception as exc:
         logger.exception("前置校验失败")
@@ -273,9 +282,12 @@ async def chat_precheck(payload: PrecheckRequest) -> PrecheckResponse:
 
 # ── POST /chat/themes：生成或重新生成 PPT 样式模板（普通 JSON，不走 SSE）────
 @router.post("/chat/themes")
-async def chat_themes(payload: ThemeRequest) -> ThemeListResponse:
+async def chat_themes(
+    payload: ThemeRequest,
+    phone: str = Depends(get_current_phone),
+) -> ThemeListResponse:
     """一次生成 3 个视觉样式；失败时返回内置模板并标记 degraded。"""
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
     llm_token = set_llm_config(model_config)
     lang_token = set_output_lang(detect_output_lang(payload.message))
     try:
@@ -296,9 +308,9 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def _snapshot_course_id(session_id: str) -> str:
-    """从会话快照里取最近一次课件 id（供前端跳转课件库）。"""
-    snapshot = sessions.get_snapshot(session_id)
+def _snapshot_course_id(phone: str, session_id: str) -> str:
+    """从当前用户会话快照里取最近一次课件 id（供前端跳转课件库）。"""
+    snapshot = sessions.get_snapshot(phone, session_id)
     return str((snapshot or {}).get("courseId") or "")
 
 
@@ -320,7 +332,7 @@ def _terminal_payload(state: dict) -> dict:
     }
 
 
-def _push_terminal(state: dict, session_id: str, payload: dict) -> None:
+def _push_terminal(phone: str, state: dict, session_id: str, payload: dict) -> None:
     """终态推送：confirm / reply / error（主管已推）之外统一补 done 事件。
 
     - 人工确认中断（__interrupt__）→ confirm 事件（supervisor 已推过，这里只兜底）；
@@ -353,7 +365,7 @@ def _push_terminal(state: dict, session_id: str, payload: dict) -> None:
         videoUrl=payload["videoUrl"],
         partial=payload["partial"],
         failedPages=payload["failedPages"],
-        courseId=_snapshot_course_id(session_id),
+        courseId=_snapshot_course_id(phone, session_id),
         threadId=payload["threadId"],
         message="课件生成完成",
     )
@@ -361,20 +373,24 @@ def _push_terminal(state: dict, session_id: str, payload: dict) -> None:
 
 # ── POST /chat：一次性调用（既有接口，行为不变）────────────────────────────
 @router.post("/chat", response_model=ChatResponse)
-async def chat(payload: ChatRequest):
+async def chat(
+    payload: ChatRequest,
+    phone: str = Depends(get_current_phone),
+):
     """同步调用图，返回最终结果；不再推送进度事件。"""
     session_id = (payload.sessionId or "").strip()
-    history = sessions.get_history(session_id) if session_id else []
+    history = sessions.get_history(phone, session_id) if session_id else []
     prechecked_topic = (
-        sessions.get_precheck_topic(session_id, payload.precheckToken, payload.message)
+        sessions.get_precheck_topic(phone, session_id, payload.precheckToken, payload.message)
         if payload.precheckToken else ""
     )
     # 解析所选模型并注入当前上下文；get_llm 会在本次请求内优先使用它
-    token = set_llm_config(await resolve_llm_config(payload.modelId))
+    token = set_llm_config(await resolve_llm_config(phone, payload.modelId))
     lang_token = set_output_lang(detect_output_lang(payload.message))
     try:
         state = await run_classroom(
             payload.message,
+            phone=phone,
             thread_id=payload.threadId,
             auto_confirm=payload.autoConfirm,
             outline_only=payload.outlineOnly,
@@ -389,16 +405,22 @@ async def chat(payload: ChatRequest):
         reset_llm_config(token)
     result = _terminal_payload(state)
     if session_id and result["needLecture"]:
-        sessions.append_message(session_id, "user", payload.message)
+        sessions.append_message(phone, session_id, "user", payload.message)
         sessions.append_message(
-            session_id, "assistant", result["reply"] or f"已生成课件：{result['topic']}"
+            phone,
+            session_id,
+            "assistant",
+            result["reply"] or f"已生成课件：{result['topic']}",
         )
-    return ChatResponse(**result, courseId=_snapshot_course_id(session_id))
+    return ChatResponse(**result, courseId=_snapshot_course_id(phone, session_id))
 
 
 # ── POST /chat/stream：SSE 进度流 ──────────────────────────────────────────
 @router.post("/chat/stream")
-async def chat_stream(payload: ChatRequest):
+async def chat_stream(
+    payload: ChatRequest,
+    phone: str = Depends(get_current_phone),
+):
     """SSE 进度流：图跑在后台任务，进度事件经队列推给前端。
 
     终态三种：done（生成成功，data 含 partial/failedPages）、reply（闲聊）、
@@ -409,21 +431,22 @@ async def chat_stream(payload: ChatRequest):
     run_id = (payload.runId or "").strip() or uuid4().hex
     events: asyncio.Queue = asyncio.Queue()
     # 先按所选模型解析运行参数；create_task 会自动继承这份上下文
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
 
     # 先取历史（不含本轮消息）供意图识别，再记录本轮用户消息
-    history = sessions.get_history(session_id) if session_id else []
+    history = sessions.get_history(phone, session_id) if session_id else []
     prechecked_topic = (
-        sessions.get_precheck_topic(session_id, payload.precheckToken, payload.message)
+        sessions.get_precheck_topic(phone, session_id, payload.precheckToken, payload.message)
         if payload.precheckToken else ""
     )
     if session_id:
-        sessions.append_message(session_id, "user", payload.message)
+        sessions.append_message(phone, session_id, "user", payload.message)
 
     async def _runner():
         try:
             state = await run_classroom(
                 payload.message,
+                phone=phone,
                 thread_id=thread_id,
                 auto_confirm=payload.autoConfirm,
                 outline_only=payload.outlineOnly,
@@ -436,11 +459,12 @@ async def chat_stream(payload: ChatRequest):
             result = _terminal_payload(state)
             if session_id and result["needLecture"]:
                 sessions.append_message(
+                    phone,
                     session_id,
                     "assistant",
                     result["reply"] or f"已生成课件：{result['topic']}",
                 )
-            _push_terminal(state, session_id, result)
+            _push_terminal(phone, state, session_id, result)
         except Exception as exc:
             logger.exception("生成失败")
             _emit("error", "done", message=_friendly_error_message(exc))
@@ -452,9 +476,10 @@ async def chat_stream(payload: ChatRequest):
         set_progress_emitter(events.put_nowait)
         # create_task 会复制当前上下文：后台任务里的 get_llm 能读到本次所选模型
         llm_token = set_llm_config(model_config)
-        lang_token = set_output_lang(_request_lang(payload))
+        lang_token = set_output_lang(_request_lang(payload, phone))
+        phone_token = set_current_phone(phone)
         task = asyncio.create_task(_runner())
-        _register_task(run_id, task)
+        _register_task(phone, run_id, task)
         try:
             while True:
                 try:
@@ -466,7 +491,7 @@ async def chat_stream(payload: ChatRequest):
                     break
                 yield _sse(event)
         finally:
-            _forget_task(run_id, task)
+            _forget_task(phone, run_id, task)
             set_progress_emitter(None)
             # 客户端断开/主动取消时，不能让后台任务继续跑完：显式 cancel 并等待其收敛。
             if not task.done():
@@ -478,6 +503,7 @@ async def chat_stream(payload: ChatRequest):
             except Exception:
                 logger.exception("生成任务收尾异常")
             finally:
+                reset_current_phone(phone_token)
                 reset_output_lang(lang_token)
                 reset_llm_config(llm_token)
 
@@ -494,7 +520,10 @@ async def chat_stream(payload: ChatRequest):
 
 # ── POST /chat/confirm：人工确认大纲后恢复执行 ──────────────────────────────
 @router.post("/chat/confirm")
-async def chat_confirm(payload: ConfirmRequest):
+async def chat_confirm(
+    payload: ConfirmRequest,
+    phone: str = Depends(get_current_phone),
+):
     """SSE：恢复被 interrupt 的图执行。
 
     catalogList 可被用户编辑（标题/讲稿增删改），恢复后只重走 page/audio；
@@ -510,7 +539,7 @@ async def chat_confirm(payload: ConfirmRequest):
     run_id = (payload.runId or "").strip() or thread_id
     events: asyncio.Queue = asyncio.Queue()
     # 确认后继续生成仍沿用用户当前选中的模型
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
     answer = {
         "confirmed": bool(payload.confirmed),
         "catalogList": payload.catalogList or [],
@@ -521,7 +550,7 @@ async def chat_confirm(payload: ConfirmRequest):
         try:
             state = await resume_classroom(thread_id, answer)
             result = _terminal_payload(state)
-            _push_terminal(state, (state.get("sessionId") or ""), result)
+            _push_terminal(phone, state, (state.get("sessionId") or ""), result)
         except Exception as exc:
             logger.exception("确认后恢复执行失败")
             _emit("error", "done", message=_friendly_error_message(exc))
@@ -533,9 +562,10 @@ async def chat_confirm(payload: ConfirmRequest):
         set_progress_emitter(events.put_nowait)
         # create_task 会复制当前上下文：后台任务里的 get_llm 能读到本次所选模型
         llm_token = set_llm_config(model_config)
-        lang_token = set_output_lang(_request_lang(payload))
+        lang_token = set_output_lang(_request_lang(payload, phone))
+        phone_token = set_current_phone(phone)
         task = asyncio.create_task(_runner())
-        _register_task(run_id, task)
+        _register_task(phone, run_id, task)
         try:
             while True:
                 try:
@@ -547,7 +577,7 @@ async def chat_confirm(payload: ConfirmRequest):
                     break
                 yield _sse(event)
         finally:
-            _forget_task(run_id, task)
+            _forget_task(phone, run_id, task)
             set_progress_emitter(None)
             # 客户端断开/主动取消时，不能让后台任务继续跑完：显式 cancel 并等待其收敛。
             if not task.done():
@@ -559,6 +589,7 @@ async def chat_confirm(payload: ConfirmRequest):
             except Exception:
                 logger.exception("生成任务收尾异常")
             finally:
+                reset_current_phone(phone_token)
                 reset_output_lang(lang_token)
                 reset_llm_config(llm_token)
 
@@ -575,7 +606,10 @@ async def chat_confirm(payload: ConfirmRequest):
 
 # ── POST /chat/generate：用确认后的大纲与样式新开线程生成课件 ───────────────
 @router.post("/chat/generate")
-async def chat_generate(payload: GenerateRequest):
+async def chat_generate(
+    payload: GenerateRequest,
+    phone: str = Depends(get_current_phone),
+):
     """SSE：跳过意图/检索/大纲，直接用前端确认的大纲与 PPT 样式生成课件。
 
     每次调用都新建图线程：停止生成后再次生成时，旧线程的检查点里可能残留
@@ -586,7 +620,7 @@ async def chat_generate(payload: GenerateRequest):
     topic = (payload.topic or "").strip()
     catalog_list = payload.catalogList or []
     events: asyncio.Queue = asyncio.Queue()
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
 
     async def _runner():
         try:
@@ -597,10 +631,11 @@ async def chat_generate(payload: GenerateRequest):
                 topic,
                 catalog_list,
                 payload.theme,
+                phone=phone,
                 session_id=session_id,
             )
             result = _terminal_payload(state)
-            _push_terminal(state, session_id, result)
+            _push_terminal(phone, state, session_id, result)
         except Exception as exc:
             logger.exception("生成课件失败")
             _emit("error", "done", message=_friendly_error_message(exc))
@@ -612,9 +647,10 @@ async def chat_generate(payload: GenerateRequest):
         set_progress_emitter(events.put_nowait)
         # create_task 会复制当前上下文：后台任务里的 get_llm 能读到本次所选模型
         llm_token = set_llm_config(model_config)
-        lang_token = set_output_lang(_request_lang(payload))
+        lang_token = set_output_lang(_request_lang(payload, phone))
+        phone_token = set_current_phone(phone)
         task = asyncio.create_task(_runner())
-        _register_task(run_id, task)
+        _register_task(phone, run_id, task)
         try:
             while True:
                 try:
@@ -626,7 +662,7 @@ async def chat_generate(payload: GenerateRequest):
                     break
                 yield _sse(event)
         finally:
-            _forget_task(run_id, task)
+            _forget_task(phone, run_id, task)
             set_progress_emitter(None)
             if not task.done():
                 task.cancel()
@@ -637,6 +673,7 @@ async def chat_generate(payload: GenerateRequest):
             except Exception:
                 logger.exception("生成任务收尾异常")
             finally:
+                reset_current_phone(phone_token)
                 reset_output_lang(lang_token)
                 reset_llm_config(llm_token)
 
@@ -653,20 +690,23 @@ async def chat_generate(payload: GenerateRequest):
 
 # ── POST /chat/retry：手动重试失败页（图外直调，不受派发上限约束）──────────
 @router.post("/chat/retry")
-async def chat_retry(payload: RetryRequest):
+async def chat_retry(
+    payload: RetryRequest,
+    phone: str = Depends(get_current_phone),
+):
     """SSE：重试失败页并重新组装课件。
 
-    数据源是会话快照（sessions.get_snapshot）；失败清单与重试进度以事件推送。
+    数据源是当前用户的会话快照（sessions.get_snapshot）；失败清单与重试进度以事件推送。
     """
     session_id = (payload.sessionId or "").strip()
     run_id = (payload.runId or "").strip() or uuid4().hex
     events: asyncio.Queue = asyncio.Queue()
     # 重试失败页同样使用用户当前选中的模型
-    model_config = await resolve_llm_config(payload.modelId)
+    model_config = await resolve_llm_config(phone, payload.modelId)
 
     async def _runner():
         try:
-            await _retry_failed_pages(session_id, payload.inds, theme=payload.theme)
+            await _retry_failed_pages(phone, session_id, payload.inds, theme=payload.theme)
         except Exception as exc:
             logger.exception("重试失败页失败")
             _emit("error", "done", message=_friendly_error_message(exc))
@@ -678,9 +718,10 @@ async def chat_retry(payload: RetryRequest):
         set_progress_emitter(events.put_nowait)
         # create_task 会复制当前上下文：后台任务里的 get_llm 能读到本次所选模型
         llm_token = set_llm_config(model_config)
-        lang_token = set_output_lang(_request_lang(payload))
+        lang_token = set_output_lang(_request_lang(payload, phone))
+        phone_token = set_current_phone(phone)
         task = asyncio.create_task(_runner())
-        _register_task(run_id, task)
+        _register_task(phone, run_id, task)
         try:
             while True:
                 try:
@@ -692,7 +733,7 @@ async def chat_retry(payload: RetryRequest):
                     break
                 yield _sse(event)
         finally:
-            _forget_task(run_id, task)
+            _forget_task(phone, run_id, task)
             set_progress_emitter(None)
             # 客户端断开/主动取消时，不能让后台任务继续跑完：显式 cancel 并等待其收敛。
             if not task.done():
@@ -704,6 +745,7 @@ async def chat_retry(payload: RetryRequest):
             except Exception:
                 logger.exception("生成任务收尾异常")
             finally:
+                reset_current_phone(phone_token)
                 reset_output_lang(lang_token)
                 reset_llm_config(llm_token)
 
@@ -719,12 +761,13 @@ async def chat_retry(payload: RetryRequest):
 
 
 async def _retry_failed_pages(
+    phone: str,
     session_id: str,
     inds: Optional[list],
     theme: Optional[dict] = None,
 ) -> None:
-    """重试失败页本体：重生成指定页/音频 → 重组装 → 刷新快照与资产库。"""
-    snapshot = sessions.get_snapshot(session_id)
+    """重试当前用户的失败页：重生成指定页/音频 → 重组装 → 刷新快照与资产库。"""
+    snapshot = sessions.get_snapshot(phone, session_id)
     if not snapshot:
         _emit("error", "done", message="没有可重试的课件快照，请先生成课件")
         return
@@ -798,8 +841,9 @@ async def _retry_failed_pages(
         audio_path = ""
         duration = estimate_duration(script)
         if script:
-            target_file = OUTPUT_DIR / "audio" / f"{uuid4().hex}.mp3"
-            OUTPUT_DIR.joinpath("audio").mkdir(parents=True, exist_ok=True)
+            audio_dir = user_audio_dir(phone)
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            target_file = audio_dir / f"{uuid4().hex}.mp3"
             try:
                 await tts_save(script, target_file)
                 audio_path = str(target_file)
@@ -846,8 +890,9 @@ async def _retry_failed_pages(
                 script = _clean_script("\n".join(module.get("context") or []))
         if not script:
             continue
-        target_file = OUTPUT_DIR / "audio" / f"{uuid4().hex}.mp3"
-        target_file.parent.mkdir(parents=True, exist_ok=True)
+        audio_dir = user_audio_dir(phone)
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        target_file = audio_dir / f"{uuid4().hex}.mp3"
         try:
             await tts_save(script, target_file)
             item["audio_path"] = str(target_file)
@@ -864,16 +909,18 @@ async def _retry_failed_pages(
     if course_html_path:
         Path(course_html_path).write_text(course_html, encoding="utf-8")
     else:
-        course_html_path = str(OUTPUT_DIR / "videos" / f"{uuid4().hex}.html")
-        Path(course_html_path).parent.mkdir(parents=True, exist_ok=True)
+        video_dir = user_videos_dir(phone)
+        video_dir.mkdir(parents=True, exist_ok=True)
+        course_html_path = str(video_dir / f"{uuid4().hex}.html")
         Path(course_html_path).write_text(course_html, encoding="utf-8")
-    cleanup_audio_outputs()
+    cleanup_audio_outputs(phone)
 
     # 刷新快照与资产库（to_thread 包裹同步 MySQL 调用）
     remaining = [
         row for row in failed_rows if int(row.get("ind") or -1) not in set(targets)
     ] + [row for row in still_failed]
     sessions.update_snapshot(
+        phone,
         session_id,
         pageList=new_pages,
         audioList=new_audios,
@@ -882,10 +929,14 @@ async def _retry_failed_pages(
         selectedTheme=selected_theme,
     )
     # 保留原记录的创建时间与 id，状态随失败清单变化
-    record = await asyncio.to_thread(course_db.get_course, course_id) if course_id else None
+    record = (
+        await asyncio.to_thread(course_db.get_course, phone, course_id)
+        if course_id else None
+    )
     try:
         await asyncio.to_thread(
             lambda: course_db.save_course(
+                phone,
                 course_id=course_id or uuid4().hex,
                 topic=topic,
                 created_at=(record or {}).get("createdAt") or "",
@@ -913,13 +964,16 @@ async def _retry_failed_pages(
 
 # ── POST /chat/cancel：主动取消正在进行的生成任务 ───────────────────────────
 @router.post("/chat/cancel")
-async def chat_cancel(payload: CancelRequest):
-    """按 runId 取消后台生成任务。
+async def chat_cancel(
+    payload: CancelRequest,
+    phone: str = Depends(get_current_phone),
+):
+    """按「当前用户 + runId」取消后台生成任务。
 
     前端在「中断生成 / 返回首页 / 刷新页面」时调用，让服务端停止跑图（不只是断开 SSE 连接）。
     返回 cancelled 表示是否命中了一个仍在运行的任务。
     """
     run_id = (payload.runId or "").strip()
-    cancelled = _cancel_task(run_id) if run_id else False
+    cancelled = _cancel_task(phone, run_id) if run_id else False
     logger.info("取消生成任务 runId=%s，命中=%s", run_id or "(空)", cancelled)
     return {"cancelled": cancelled}

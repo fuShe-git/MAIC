@@ -47,6 +47,8 @@ from pymilvus import (
     WeightedRanker,
 )
 
+from app.core.ownership import DEFAULT_OWNER_PHONE, phone_segment
+from app.core.user_context import get_current_phone_optional
 from app.storage import embedding_db
 
 # 显式指定 server/.env，否则以脚本方式运行时读不到配置
@@ -67,29 +69,32 @@ DENSE_METRIC = "COSINE"
 # 基础：向量化（把问题 / 文本转成 dense 向量）
 # ---------------------------------------------------------------------------
 
-def get_dim() -> int:
-    """当前生效的向量维度：设置页保存的配置优先，异常时回退 DIM。"""
+def _owner_phone(phone: str | None = None) -> str:
+    """解析归属手机号：显式入参 > 当前请求上下文 > 离线脚本默认用户。"""
+    return str(phone or get_current_phone_optional() or DEFAULT_OWNER_PHONE).strip()
+
+
+def collection_name_for(phone: str | None = None) -> str:
+    """每个用户使用独立集合；存量全局集合 threeKill 归默认手机号。"""
+    owner = _owner_phone(phone)
+    if owner == DEFAULT_OWNER_PHONE:
+        return COLLECTION_NAME
+    return f"{COLLECTION_NAME}_{phone_segment(owner)}"
+
+
+def get_dim(phone: str | None = None) -> int:
+    """当前用户生效的向量维度：设置页保存的配置优先，异常时回退 DIM。"""
     try:
-        return int(embedding_db.get_runtime_config()["dimensions"]) or DIM
+        return int(embedding_db.get_runtime_config(_owner_phone(phone))["dimensions"]) or DIM
     except Exception:
         logger.warning("向量维度配置读取失败，使用默认值 %d", DIM, exc_info=True)
         return DIM
 
 
-@lru_cache
-def get_embeddings() -> OpenAIEmbeddings:
-    """获取 embedding 客户端，首次调用时创建并缓存。
-
-    配置优先级：设置页保存到数据库的唯一配置 > server/.env 默认值。
-    保存配置后由 /api/embedding-config 调用 cache_clear() 使其重新初始化。
-
-    Returns:
-        OpenAIEmbeddings: 按当前配置初始化的客户端。
-
-    Raises:
-        RuntimeError: 配置和环境变量里都没有 API Key。
-    """
-    config = embedding_db.get_runtime_config()
+@lru_cache(maxsize=64)
+def _get_embeddings(phone: str) -> OpenAIEmbeddings:
+    """按手机号缓存 embedding 客户端，避免 A 用户的配置被 B 用户复用。"""
+    config = embedding_db.get_runtime_config(phone)
     api_key = (config["api_key"] or "").strip()
     if not api_key:
         raise RuntimeError(
@@ -113,11 +118,29 @@ def get_embeddings() -> OpenAIEmbeddings:
         return OpenAIEmbeddings(**kwargs)
 
 
-def embed_text(text: str) -> list[float]:
+def get_embeddings(phone: str | None = None) -> OpenAIEmbeddings:
+    """获取当前用户的 embedding 客户端（按手机号缓存）。
+
+    配置优先级：设置页保存到数据库的该用户配置 > server/.env 默认值。
+    保存配置后由 /api/embedding-config 调用 clear_embeddings_cache() 使其重新初始化。
+
+    Raises:
+        RuntimeError: 配置和环境变量里都没有 API Key。
+    """
+    return _get_embeddings(_owner_phone(phone))
+
+
+def clear_embeddings_cache() -> None:
+    """清空全部 embedding 客户端缓存；配置变更后调用。"""
+    _get_embeddings.cache_clear()
+
+
+def embed_text(text: str, phone: str | None = None) -> list[float]:
     """把单条文本向量化，常用于把用户问题转成检索用的查询向量。
 
     Args:
         text: 待向量化的文本，前后空白会在内部去掉。
+        phone: 归属手机号；不传时读当前请求上下文。
 
     Returns:
         list[float]: 长度由当前 Embedding 配置决定的稠密向量，可直接传给 search_dense / hybrid_search。
@@ -128,15 +151,20 @@ def embed_text(text: str) -> list[float]:
     text = (text or "").strip()
     if not text:
         raise ValueError("待向量化的文本不能为空")
-    return get_embeddings().embed_query(text)
+    return get_embeddings(phone).embed_query(text)
 
 
-def embed_texts(texts: list[str], batch_size: int = 10) -> list[list[float]]:
+def embed_texts(
+    texts: list[str],
+    batch_size: int = 10,
+    phone: str | None = None,
+) -> list[list[float]]:
     """批量向量化文本。
 
     Args:
         texts: 待向量化的文本列表，空串与纯空白项会被丢弃。
         batch_size: 单次请求的文本条数上限，百炼限制为 10，超出会自动分批。
+        phone: 归属手机号；不传时读当前请求上下文。
 
     Returns:
         list[list[float]]: 与清理后的输入一一对应的向量列表；输入全为空时返回 []。
@@ -147,7 +175,7 @@ def embed_texts(texts: list[str], batch_size: int = 10) -> list[list[float]]:
     cleaned = [t.strip() for t in (texts or []) if t and t.strip()]
     if not cleaned:
         return []
-    return get_embeddings().embed_documents(cleaned, chunk_size=batch_size)
+    return get_embeddings(phone).embed_documents(cleaned, chunk_size=batch_size)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +307,8 @@ def insert_texts(
     client: MilvusClient,
     data: list[dict],
     batch_size: int = 10,
-    collection_name: str = COLLECTION_NAME,
+    collection_name: str | None = None,
+    phone: str | None = None,
 ) -> int:
     """只提供原文即可入库：内部先用 embedding 模型把 page_content 算成 dense 向量，再写入。
 
@@ -288,7 +317,8 @@ def insert_texts(
         data: 记录列表，每条需含 "page_content" 字段；其他字段（如 metadata 里的 source、
             split_time）原样保留，由集合的 dynamic field 承接。
         batch_size: 向量化时单次请求的条数上限，百炼限制为 10。
-        collection_name: 集合名，默认 rag_demo。
+        collection_name: 集合名；不传时按当前用户生成独立集合。
+        phone: 归属手机号；不传时读当前请求上下文，离线脚本回退默认用户。
 
     Returns:
         int: 实际写入条数；page_content 为空或纯空白的记录会被跳过，可能小于传入条数。
@@ -304,16 +334,21 @@ def insert_texts(
     if not docs:
         return 0
 
-    expected_dim = get_dim()
-    existing_dim = _collection_dim(client, collection_name)
+    target = collection_name or collection_name_for(phone)
+    expected_dim = get_dim(phone)
+    existing_dim = _collection_dim(client, target)
     if existing_dim and existing_dim != expected_dim:
         raise ValueError(
-            f"向量维度不一致：集合 {collection_name} 为 {existing_dim} 维，"
+            f"向量维度不一致：集合 {target} 为 {existing_dim} 维，"
             f"当前配置为 {expected_dim} 维；请同步修改 Embedding 配置的向量维度，"
             "或用 create_collection(client, drop_existing=True) 重建集合（会清空旧数据）"
         )
 
-    vectors = embed_texts([doc["page_content"] for doc in docs], batch_size=batch_size)
+    vectors = embed_texts(
+        [doc["page_content"] for doc in docs],
+        batch_size=batch_size,
+        phone=phone,
+    )
 
     for doc, vector in zip(docs, vectors):
         if len(vector) != expected_dim:
@@ -323,7 +358,7 @@ def insert_texts(
             )
         doc["dense"] = vector
 
-    return insert_docs(client, docs, collection_name=collection_name)
+    return insert_docs(client, docs, collection_name=target)
 
 
 # ---------------------------------------------------------------------------

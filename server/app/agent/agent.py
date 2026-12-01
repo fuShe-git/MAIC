@@ -93,15 +93,15 @@ def get_llm_config() -> Optional[dict]:
     return _LLM_CONFIG.get()
 
 
-async def resolve_llm_config(model_id: Optional[str]) -> Optional[dict]:
-    """按前端传来的「配置 id:模型 id」解析运行参数；未命中回退系统默认。
+async def resolve_llm_config(phone: str, model_id: Optional[str]) -> Optional[dict]:
+    """按当前用户的「配置 id:模型 id」解析运行参数；未命中回退系统默认。
 
     MySQL 访问是同步 IO，这里用 to_thread 包一层，避免阻塞事件循环。
     """
     raw = (model_id or "").strip()
     if not raw or raw == _PLATFORM_DEFAULT_ID:
         return None
-    config = await asyncio.to_thread(llm_config_db.get_runtime_model, raw)
+    config = await asyncio.to_thread(llm_config_db.get_runtime_model, phone, raw)
     if config is None:
         # 配置可能已被删除：只记 id，不打印密钥，生成流程继续走系统默认
         logger.warning("未找到所选模型配置，回退系统默认：%s", raw)

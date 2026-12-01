@@ -17,20 +17,26 @@ from __future__ import annotations
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Cookie, Depends, HTTPException, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import get_settings
+from app.core.ownership import require_phone
+from app.core.user_context import reset_current_phone, set_current_phone
 from app.storage import user_db
 
 logger = logging.getLogger(__name__)
 
 # auto_error=False：缺少 Authorization 头时自己抛 401，方便统一错误文案
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+# iframe / <video> / <img> 无法携带 Authorization 头，用同源 HttpOnly Cookie 给资源请求鉴权
+ASSET_COOKIE_NAME = "maic_asset_token"
+_ASSET_SCOPE = "asset"
 
 # 未配置 JWT_SECRET 时的进程级临时密钥：重启即失效，但不留后门
 _FALLBACK_SECRET = secrets.token_urlsafe(48)
@@ -105,6 +111,91 @@ def decode_access_token(token: str) -> Optional[str]:
     return str(subject) if subject else None
 
 
+def _asset_cookie_path() -> str:
+    """资源 Cookie 只送到 API 前缀下，避免影响站点其它路径。"""
+    return (get_settings().api_prefix or "").rstrip("/") or "/"
+
+
+def create_asset_token(user_id: str, phone: str) -> tuple[str, int]:
+    """签发资源访问令牌（只用于 iframe/img/video），返回 (token, 过期时间戳秒)。"""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    expire_days = max(1, int(settings.jwt_expire_days or 7))
+    expires_at = now + timedelta(days=expire_days)
+    payload = {
+        "sub": user_id,
+        "phone": str(phone or "").strip(),
+        "scope": _ASSET_SCOPE,
+        "iat": int(now.timestamp()),
+        "exp": int(expires_at.timestamp()),
+    }
+    token = jwt.encode(payload, _secret(), algorithm=settings.jwt_algorithm or "HS256")
+    return token, int(expires_at.timestamp())
+
+
+def decode_asset_token(token: str) -> Optional[str]:
+    """校验资源令牌并返回手机号；签名、过期或 scope 不合法统一返回 None。"""
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(
+            token,
+            _secret(),
+            algorithms=[get_settings().jwt_algorithm or "HS256"],
+        )
+    except jwt.ExpiredSignatureError:
+        return None
+    except jwt.InvalidTokenError:
+        return None
+    if payload.get("scope") != _ASSET_SCOPE:
+        return None
+    phone = str(payload.get("phone") or "").strip()
+    return phone or None
+
+
+def set_asset_cookie(response: Response, user: dict[str, Any]) -> None:
+    """登录 / 注册 / 校验登录态时写入资源 Cookie；浏览器会自动随 iframe 请求携带。"""
+    phone = str(user.get("phone") or "").strip()
+    user_id = str(user.get("id") or "").strip()
+    if not phone or not user_id:
+        return
+    token, expires_at = create_asset_token(user_id, phone)
+    max_age = max(0, expires_at - int(datetime.now(timezone.utc).timestamp()))
+    response.set_cookie(
+        key=ASSET_COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        secure=bool(get_settings().asset_cookie_secure),
+        path=_asset_cookie_path(),
+    )
+
+
+def clear_asset_cookie(response: Response) -> None:
+    """退出登录时清除资源 Cookie。"""
+    response.delete_cookie(
+        key=ASSET_COOKIE_NAME,
+        path=_asset_cookie_path(),
+        httponly=True,
+        samesite="lax",
+        secure=bool(get_settings().asset_cookie_secure),
+    )
+
+
+def get_asset_phone(
+    asset_token: Optional[str] = Cookie(default=None, alias=ASSET_COOKIE_NAME),
+) -> str:
+    """资源路由依赖：从 HttpOnly Cookie 取当前手机号，失败抛 401。"""
+    phone = decode_asset_token(asset_token or "")
+    if not phone:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="资源访问未授权，请重新登录",
+        )
+    return phone
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
 ) -> dict[str, Any]:
@@ -129,6 +220,24 @@ def get_current_user(
     if not user or user.get("status") != "active":
         raise unauthorized
     return user
+
+
+def get_current_phone(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> Iterator[str]:
+    """业务路由依赖：从登录态取手机号并写入 ContextVar，请求结束后复原。"""
+    try:
+        phone = require_phone(str(user.get("phone") or ""))
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="登录状态异常，请重新登录",
+        )
+    token = set_current_phone(phone)
+    try:
+        yield phone
+    finally:
+        reset_current_phone(token)
 
 
 def public_user(user: dict[str, Any]) -> dict[str, Any]:

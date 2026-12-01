@@ -67,9 +67,9 @@ def _normalize_pages(raw_pages: Any) -> list[dict[str, Any]]:
     return pages
 
 
-async def _load_pages(course_id: str) -> list[dict[str, Any]]:
-    """按课件 id 从业务库（MySQL）补齐正文；同步 IO 放线程池。"""
-    record = await asyncio.to_thread(course_db.get_course, course_id)
+async def _load_pages(phone: str, course_id: str) -> list[dict[str, Any]]:
+    """按「手机号 + 课件 id」从业务库（MySQL）补齐正文；同步 IO 放线程池。"""
+    record = await asyncio.to_thread(course_db.get_course, phone, course_id)
     if not record:
         return []
     return _normalize_pages(record.get("pageList"))
@@ -245,7 +245,7 @@ def _collect_sources(
 
 
 async def stream_answer(
-    payload: dict[str, Any], request_id: str
+    payload: dict[str, Any], request_id: str, phone: str
 ) -> AsyncGenerator[dict[str, Any], None]:
     """产出讨论 SSE 事件：meta / delta / sources / done。"""
     settings = get_settings()
@@ -260,7 +260,7 @@ async def stream_answer(
     raw_pages = payload.get("coursePages") if first_question else None
     pages = _normalize_pages(raw_pages) if isinstance(raw_pages, list) else []
     if not pages and course_id:
-        pages = await _load_pages(course_id)
+        pages = await _load_pages(phone, course_id)
 
     current = _current_ind(page_label, pages)
     material, page_meta, compressed = _build_material(

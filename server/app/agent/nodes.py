@@ -26,7 +26,7 @@ from app.agent.state import (
     PageModule,
     SimpleState,
 )
-from app.tools.milvus import embed_text, get_client, hybrid_search
+from app.tools.milvus import collection_name_for, embed_text, get_client, hybrid_search
 
 # ── langchain 版本兼容垫片 ─────────────────────────────────────────────────
 # langchain-core 0.3.x 的 globals.py 会读取根包 langchain 的 debug / verbose /
@@ -632,17 +632,22 @@ def _module_outline(module: CatalogModule) -> str:
     )
 
 
-def _retrieve_docs(topic: str, top_k: int = RAG_TOP_K) -> list[str]:
-    """同步检索三国杀知识库（混合检索：语义 + BM25 关键词），返回命中的原文。
+def _retrieve_docs(topic: str, phone: str, top_k: int = RAG_TOP_K) -> list[str]:
+    """同步检索当前用户的三国杀知识库（混合检索：语义 + BM25 关键词）。
 
     混合检索的两路输入：dense 路要查询向量，sparse 路要查询原文，因此向量化和原文都要传。
+    集合按手机号隔离；用户还没建过知识库时直接返回空，不影响课件生成。
     """
     client = get_client()
+    collection_name = collection_name_for(phone)
+    if not client.has_collection(collection_name):
+        return []
     hits = hybrid_search(
         client,
-        query_vector=embed_text(topic),
+        query_vector=embed_text(topic, phone),
         query_text=topic,
         limit=top_k,
+        collection_name=collection_name,
     )
     return [
         str(hit.get("page_content") or "").strip()
@@ -651,10 +656,10 @@ def _retrieve_docs(topic: str, top_k: int = RAG_TOP_K) -> list[str]:
     ]
 
 
-async def _search_sanguosha_docs(topic: str) -> list[str]:
-    """在线程里执行检索：pymilvus 与 embedding 都是同步网络 IO，直接调用会阻塞事件循环。"""
+async def _search_sanguosha_docs(topic: str, phone: str) -> list[str]:
+    """在线程里执行当前用户的检索：pymilvus 与 embedding 都是同步网络 IO。"""
     try:
-        return await asyncio.to_thread(_retrieve_docs, topic)
+        return await asyncio.to_thread(_retrieve_docs, topic, phone)
     except Exception as exc:  # 知识库不可用不该中断整堂课，降级为纯模型知识
         logger.warning("三国杀资料检索失败，改用模型自身知识：%s", exc)
         return []

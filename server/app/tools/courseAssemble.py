@@ -16,7 +16,7 @@ import shutil
 from html import escape
 from pathlib import Path
 
-from app.agent.nodes import OUTPUT_DIR
+from app.core.paths import user_audio_dir
 
 logger = logging.getLogger(__name__)
 
@@ -249,12 +249,13 @@ def build_course_html(topic: str, pages: list[dict], audios: list[dict]) -> str:
     )
 
 
-def cleanup_audio_outputs() -> None:
-    """删除 outputs/audio 目录及其下所有中间音频（课件已内嵌 base64，不再需要）。
+def cleanup_audio_outputs(phone: str) -> None:
+    """删除当前用户的中间音频目录（课件已内嵌 base64，不再需要）。
 
+    只清理该用户自己的目录，避免 A 用户生成时删掉 B 用户正在用的音频。
     清理失败只记日志，不影响已生成的课件。
     """
-    audio_dir = OUTPUT_DIR / "audio"
+    audio_dir = user_audio_dir(phone)
     if not audio_dir.exists():
         return
     try:

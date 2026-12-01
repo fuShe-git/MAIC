@@ -21,15 +21,17 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app.core.config import get_settings
 from app.core.security import (
+    clear_asset_cookie,
     create_access_token,
     get_current_user,
     hash_password,
     public_user,
+    set_asset_cookie,
     verify_password,
 )
 from app.services.sms import build_sms_provider, mask_phone
@@ -220,7 +222,7 @@ async def send_sms_code(payload: SendSmsPayload):
 
 
 @router.post("/register", summary="手机号验证码注册")
-async def register(payload: RegisterPayload):
+async def register(payload: RegisterPayload, response: Response):
     """注册成功后直接返回 token，前端无需再登录一次。"""
     phone = _clean_phone(payload.phone)
     password = _clean_password(payload.password)
@@ -234,12 +236,13 @@ async def register(payload: RegisterPayload):
         raise HTTPException(status_code=409, detail="该手机号已注册，请直接登录")
 
     await asyncio.to_thread(_mark_login, user)
+    set_asset_cookie(response, user)
     logger.info("新用户注册成功：%s", mask_phone(phone))
     return _auth_response(user)
 
 
 @router.post("/login/password", summary="手机号密码登录")
-async def login_with_password(payload: PasswordLoginPayload):
+async def login_with_password(payload: PasswordLoginPayload, response: Response):
     """密码登录；手机号不存在与密码错误使用同一提示，避免账号枚举。"""
     phone = _clean_phone(payload.phone)
     password = payload.password or ""
@@ -257,11 +260,12 @@ async def login_with_password(payload: PasswordLoginPayload):
         raise HTTPException(status_code=400, detail="手机号或密码不正确")
 
     await asyncio.to_thread(_mark_login, user)
+    set_asset_cookie(response, user)
     return _auth_response(user)
 
 
 @router.post("/login/sms", summary="手机号验证码登录")
-async def login_with_sms(payload: SmsLoginPayload):
+async def login_with_sms(payload: SmsLoginPayload, response: Response):
     """验证码登录：手机号必须已注册，验证码一次一用。"""
     phone = _clean_phone(payload.phone)
     code = _clean_code(payload.code)
@@ -274,20 +278,26 @@ async def login_with_sms(payload: SmsLoginPayload):
 
     await asyncio.to_thread(_verify_sms_code, phone, "login", code)
     await asyncio.to_thread(_mark_login, user)
+    set_asset_cookie(response, user)
     return _auth_response(user)
 
 
 @router.get("/me", summary="获取当前登录用户")
-async def me(user: dict[str, Any] = Depends(get_current_user)):
-    """供前端启动时校验本地 token 是否仍然有效。"""
+async def me(response: Response, user: dict[str, Any] = Depends(get_current_user)):
+    """供前端启动时校验本地 token 是否仍然有效，并顺带补齐资源 Cookie。"""
+    set_asset_cookie(response, user)
     return public_user(user)
 
 
 @router.post("/logout", summary="退出登录")
-async def logout(user: dict[str, Any] = Depends(get_current_user)):
+async def logout(
+    response: Response,
+    user: dict[str, Any] = Depends(get_current_user),
+):
     """JWT 无状态，服务端无需销毁；这里只做一次登录态有效性确认。
 
     前端负责清除本地 token；若以后需要「立即吊销」，可引入黑名单表。
     """
+    clear_asset_cookie(response)
     logger.info("用户退出登录：%s", mask_phone(str(user.get("phone") or "")))
     return {"ok": True}

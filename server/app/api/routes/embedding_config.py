@@ -12,9 +12,10 @@ import logging
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.core.security import get_current_phone
 from app.storage import embedding_db
 from app.tools import milvus
 
@@ -75,17 +76,21 @@ def _clean_payload(payload: EmbeddingConfigPayload) -> dict:
 
 
 @router.get("")
-async def get_config():
-    """读取配置；密钥脱敏。"""
-    return await asyncio.to_thread(embedding_db.get_config)
+async def get_config(phone: str = Depends(get_current_phone)):
+    """读取当前用户的配置；密钥脱敏。"""
+    return await asyncio.to_thread(embedding_db.get_config, phone)
 
 
 @router.put("")
-async def save_config(payload: EmbeddingConfigPayload):
-    """新增 / 覆盖唯一配置，并让 embedding 客户端重新初始化。"""
+async def save_config(
+    payload: EmbeddingConfigPayload,
+    phone: str = Depends(get_current_phone),
+):
+    """新增 / 覆盖当前用户的配置，并让 embedding 客户端重新初始化。"""
     data = _clean_payload(payload)
     saved = await asyncio.to_thread(
         embedding_db.save_config,
+        phone,
         data["base_url"],
         data["model"],
         data["dimensions"],
@@ -94,17 +99,20 @@ async def save_config(payload: EmbeddingConfigPayload):
     )
     if not saved:
         raise HTTPException(status_code=500, detail="向量化配置保存失败")
-    milvus.get_embeddings.cache_clear()
+    milvus.clear_embeddings_cache()
     return saved
 
 
 @router.post("/test")
-async def test_connection(payload: EmbeddingConfigPayload):
+async def test_connection(
+    payload: EmbeddingConfigPayload,
+    phone: str = Depends(get_current_phone),
+):
     """按表单参数请求一次 /embeddings，验证地址、模型名、维度与密钥。"""
     data = _clean_payload(payload)
     api_key = data["api_key"]
     if not api_key or api_key.startswith(embedding_db.MASK_PREFIX):
-        runtime = await asyncio.to_thread(embedding_db.get_runtime_config)
+        runtime = await asyncio.to_thread(embedding_db.get_runtime_config, phone)
         api_key = runtime["api_key"]
     if not api_key:
         raise HTTPException(

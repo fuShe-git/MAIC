@@ -1,9 +1,7 @@
-"""Embedding（向量化）配置持久化：MySQL 单条记录。
-
-与 llm_configs 的多条配置不同，向量化服务只有一个全局配置，
-因此表用 `id = 1` 加 CHECK 约束（MySQL 8.0.16+ 生效），数据库层面保证「只能有一个值」。
+"""Embedding（向量化）配置持久化：MySQL 按手机号各存一条。
 
 约定：
+- 每个登录手机号有自己的一份向量化配置，互不可见；
 - 未保存过配置时，读取结果回退 server/.env 的平台默认值，并标记 isDefault=True；
 - 密钥对外脱敏，空值或脱敏占位回传时表示保留原密钥；
 - 库里没填密钥时，运行时仍可使用 .env 里的 VECTOR_API_KEY；
@@ -27,7 +25,6 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 logger = logging.getLogger(__name__)
 
 MASK_PREFIX = "****"
-ROW_ID = 1
 DEFAULT_BASE_URL = os.getenv(
     "VECTOR_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"
 )
@@ -83,12 +80,12 @@ def _row_config(row: Row, reveal_key: bool) -> dict:
     }
 
 
-def get_config(reveal_key: bool = False) -> dict:
-    """读取唯一的向量化配置；没有记录时返回平台默认值。"""
+def get_config(phone: str, reveal_key: bool = False) -> dict:
+    """读取当前用户的向量化配置；没有记录时返回平台默认值。"""
     try:
         with open_connection() as conn:
             row = conn.execute(
-                "SELECT * FROM embedding_config WHERE id = %s", (ROW_ID,)
+                "SELECT * FROM embedding_config WHERE phone = %s", (phone,)
             ).fetchone()
             return _row_config(row, reveal_key) if row else _default_config(reveal_key)
     except Exception:
@@ -96,19 +93,20 @@ def get_config(reveal_key: bool = False) -> dict:
         return _default_config(reveal_key)
 
 
-def get_runtime_config() -> dict:
-    """后端内部使用：返回含真实密钥的配置，供 embedding 客户端初始化。"""
-    return get_config(reveal_key=True)
+def get_runtime_config(phone: str) -> dict:
+    """后端内部使用：返回当前用户含真实密钥的配置，供 embedding 客户端初始化。"""
+    return get_config(phone, reveal_key=True)
 
 
 def save_config(
+    phone: str,
     base_url: str,
     model: str,
     dimensions: int,
     timeout: int,
     api_key: str,
 ) -> Optional[dict]:
-    """新增或覆盖唯一配置；apiKey 留空 / 脱敏占位时保留原密钥。
+    """新增或覆盖当前用户的配置；apiKey 留空 / 脱敏占位时保留原密钥。
 
     失败返回 None，由接口层转成 500，避免前端误以为保存成功。
     """
@@ -116,7 +114,7 @@ def save_config(
     try:
         with open_connection() as conn:
             row = conn.execute(
-                "SELECT api_key FROM embedding_config WHERE id = %s", (ROW_ID,)
+                "SELECT api_key FROM embedding_config WHERE phone = %s", (phone,)
             ).fetchone()
             key = (api_key or "").strip()
             if not key or key.startswith(MASK_PREFIX):
@@ -125,7 +123,7 @@ def save_config(
             conn.execute(
                 """
                 INSERT INTO embedding_config
-                    (id, base_url, model, dimensions, timeout, api_key, created_at, updated_at)
+                    (phone, base_url, model, dimensions, timeout, api_key, created_at, updated_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     base_url = VALUES(base_url),
@@ -135,10 +133,10 @@ def save_config(
                     api_key = VALUES(api_key),
                     updated_at = VALUES(updated_at)
                 """,
-                (ROW_ID, base_url, model, int(dimensions), int(timeout), key, now, now),
+                (phone, base_url, model, int(dimensions), int(timeout), key, now, now),
             )
             updated = conn.execute(
-                "SELECT * FROM embedding_config WHERE id = %s", (ROW_ID,)
+                "SELECT * FROM embedding_config WHERE phone = %s", (phone,)
             ).fetchone()
             return _row_config(updated, reveal_key=False) if updated else None
     except Exception:

@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     # token 有效天数（与前端本地保存时长保持一致）
     jwt_expire_days: int = 7
     jwt_algorithm: str = "HS256"
+    # 资源 Cookie 是否只走 HTTPS；生产环境建议设为 true，本地 http 开发保持 false
+    asset_cookie_secure: bool = False
 
     # ---------- 短信验证码（阿里云短信服务） ----------
     sms_provider: str = "aliyun"

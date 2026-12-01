@@ -61,21 +61,30 @@ def _clean_models(models: Optional[list[dict]]) -> list[dict]:
     return cleaned
 
 
-def _replace_models(conn: Connection, config_id: str, models: list[dict]) -> None:
+def _replace_models(
+    conn: Connection, phone: str, config_id: str, models: list[dict]
+) -> None:
     """整体覆盖某个服务商下的模型列表（先删后插，保证顺序与内容一致）。"""
-    conn.execute("DELETE FROM llm_models WHERE config_id = %s", (config_id,))
+    conn.execute(
+        "DELETE FROM llm_models WHERE phone = %s AND config_id = %s",
+        (phone, config_id),
+    )
     for index, model in enumerate(_clean_models(models)):
         conn.execute(
-            "INSERT INTO llm_models (config_id, id, name, sort_order) VALUES (%s, %s, %s, %s)",
-            (config_id, model["id"], model["name"], index),
+            "INSERT INTO llm_models (phone, config_id, id, name, sort_order) VALUES (%s, %s, %s, %s, %s)",
+            (phone, config_id, model["id"], model["name"], index),
         )
 
 
 def _config_row(conn: Connection, row: Row, reveal_key: bool) -> dict:
     """数据库行 → 对外字典；默认密钥脱敏。"""
     models = conn.execute(
-        "SELECT id, name FROM llm_models WHERE config_id = %s ORDER BY sort_order, id",
-        (row["id"],),
+        """
+        SELECT id, name FROM llm_models
+         WHERE phone = %s AND config_id = %s
+         ORDER BY sort_order, id
+        """,
+        (row["phone"], row["id"]),
     ).fetchall()
     api_key = row["api_key"] or ""
     return {
@@ -90,9 +99,10 @@ def _config_row(conn: Connection, row: Row, reveal_key: bool) -> dict:
     }
 
 
-def _get_row(conn: Connection, config_id: str) -> Optional[Row]:
+def _get_row(conn: Connection, phone: str, config_id: str) -> Optional[Row]:
     return conn.execute(
-        "SELECT * FROM llm_configs WHERE id = %s", (config_id,)
+        "SELECT * FROM llm_configs WHERE phone = %s AND id = %s",
+        (phone, config_id),
     ).fetchone()
 
 
@@ -101,11 +111,15 @@ def _identity(name: str, base_url: str) -> tuple[str, str]:
     return (name.strip().casefold(), base_url.strip().rstrip("/"))
 
 
-def _models_for(conn: Connection, config_id: str) -> list[dict]:
+def _models_for(conn: Connection, phone: str, config_id: str) -> list[dict]:
     """读出某个服务商下的模型（含 id，供合并时保留原有标识）。"""
     rows = conn.execute(
-        "SELECT id, name FROM llm_models WHERE config_id = %s ORDER BY sort_order, id",
-        (config_id,),
+        """
+        SELECT id, name FROM llm_models
+         WHERE phone = %s AND config_id = %s
+         ORDER BY sort_order, id
+        """,
+        (phone, config_id),
     ).fetchall()
     return [{"id": row["id"], "name": row["name"]} for row in rows]
 
@@ -130,13 +144,16 @@ def _merge_models(primary: list[dict], incoming: list[dict]) -> list[dict]:
 
 def _find_by_identity(
     conn: Connection,
+    phone: str,
     name: str,
     base_url: str,
     exclude_id: Optional[str] = None,
 ) -> Optional[Row]:
-    """查找「同名 + 同 Base URL」的另一条配置；exclude_id 用于编辑时跳过自己。"""
+    """查找当前用户「同名 + 同 Base URL」的另一条配置；exclude_id 用于编辑时跳过自己。"""
     target = _identity(name, base_url)
-    rows = conn.execute("SELECT * FROM llm_configs").fetchall()
+    rows = conn.execute(
+        "SELECT * FROM llm_configs WHERE phone = %s", (phone,)
+    ).fetchall()
     for row in rows:
         if exclude_id and row["id"] == exclude_id:
             continue
@@ -150,10 +167,11 @@ def _pick_keep_row(left: Row, right: Row) -> Row:
     return left if (left["created_at"] or "", left["id"]) <= (right["created_at"] or "", right["id"]) else right
 
 
-def _merge_duplicate_rows(conn: Connection) -> int:
-    """把库里已有的「同名 + 同 Base URL」配置合并为一条；返回删除的重复条数。"""
+def _merge_duplicate_rows(conn: Connection, phone: str) -> int:
+    """把当前用户已有的「同名 + 同 Base URL」配置合并为一条；返回删除的重复条数。"""
     rows = conn.execute(
-        "SELECT * FROM llm_configs ORDER BY created_at, id"
+        "SELECT * FROM llm_configs WHERE phone = %s ORDER BY created_at, id",
+        (phone,),
     ).fetchall()
     keepers: dict[tuple[str, str], Row] = {}
     removed = 0
@@ -165,10 +183,10 @@ def _merge_duplicate_rows(conn: Connection) -> int:
             continue
 
         # 合并前重新读一次，避免连续三条重复时用到过期的密钥 / 超时
-        current = _get_row(conn, keeper["id"]) or keeper
+        current = _get_row(conn, phone, keeper["id"]) or keeper
         merged = _merge_models(
-            _models_for(conn, keeper["id"]),
-            _models_for(conn, row["id"]),
+            _models_for(conn, phone, keeper["id"]),
+            _models_for(conn, phone, row["id"]),
         )
         next_key = (current["api_key"] or "") or (row["api_key"] or "")
         next_timeout = max(
@@ -179,42 +197,57 @@ def _merge_duplicate_rows(conn: Connection) -> int:
             """
             UPDATE llm_configs
                SET api_key = %s, timeout = %s, updated_at = %s
-             WHERE id = %s
+             WHERE phone = %s AND id = %s
             """,
-            (next_key, next_timeout, _now(), keeper["id"]),
+            (next_key, next_timeout, _now(), phone, keeper["id"]),
         )
-        _replace_models(conn, keeper["id"], merged)
+        _replace_models(conn, phone, keeper["id"], merged)
         # 两表没有数据库级外键约束，这里显式清理被合并掉的那条
-        conn.execute("DELETE FROM llm_configs WHERE id = %s", (row["id"],))
-        conn.execute("DELETE FROM llm_models WHERE config_id = %s", (row["id"],))
-        keepers[key] = _get_row(conn, keeper["id"]) or keeper
+        conn.execute(
+            "DELETE FROM llm_configs WHERE phone = %s AND id = %s",
+            (phone, row["id"]),
+        )
+        conn.execute(
+            "DELETE FROM llm_models WHERE phone = %s AND config_id = %s",
+            (phone, row["id"]),
+        )
+        keepers[key] = _get_row(conn, phone, keeper["id"]) or keeper
         removed += 1
 
     if removed:
-        logger.info("已合并 %d 条重复的大模型配置", removed)
+        logger.info("已合并用户 ****%s 的 %d 条重复大模型配置", phone[-4:], removed)
     return removed
 
 
-def merge_duplicate_configs() -> int:
-    """对外暴露的一次性合并入口（应用启动时可调用）；失败返回 0。"""
+def merge_duplicate_configs(phone: Optional[str] = None) -> int:
+    """合并重复配置；传 phone 只处理该用户，不传则逐个用户处理。失败返回 0。"""
     try:
         with open_connection() as conn:
-            return _merge_duplicate_rows(conn)
+            if phone:
+                return _merge_duplicate_rows(conn, phone)
+            rows = conn.execute(
+                "SELECT DISTINCT phone FROM llm_configs WHERE phone <> ''"
+            ).fetchall()
+            total = 0
+            for row in rows:
+                total += _merge_duplicate_rows(conn, str(row[0]))
+            return total
     except Exception:
         logger.warning("重复大模型配置合并失败", exc_info=True)
         return 0
 
 
-def list_configs() -> dict:
-    """列出全部服务商配置（新建的在前），密钥均已脱敏。
+def list_configs(phone: str) -> dict:
+    """列出当前用户的服务商配置（新建的在前），密钥均已脱敏。
 
-    读取前顺手合并历史遗留的重复配置，保证前端永远看到「一个供应商一张卡」。
+    读取前顺手合并该用户历史遗留的重复配置，保证前端永远看到「一个供应商一张卡」。
     """
     try:
         with open_connection() as conn:
-            _merge_duplicate_rows(conn)
+            _merge_duplicate_rows(conn, phone)
             rows = conn.execute(
-                "SELECT * FROM llm_configs ORDER BY created_at DESC, id DESC"
+                "SELECT * FROM llm_configs WHERE phone = %s ORDER BY created_at DESC, id DESC",
+                (phone,),
             ).fetchall()
             items = [_config_row(conn, row, reveal_key=False) for row in rows]
         return {"items": items}
@@ -224,33 +257,34 @@ def list_configs() -> dict:
 
 
 def create_config(
+    phone: str,
     name: str,
     base_url: str,
     api_key: str,
     timeout: int,
     models: Optional[list[dict]],
 ) -> Optional[dict]:
-    """新建服务商配置；同名 + 同 Base URL 已存在时把模型合并进去，不再新建卡片。"""
+    """新建当前用户的服务商配置；同名 + 同 Base URL 已存在时合并模型，不再新建卡片。"""
     cleaned_models = _clean_models(models)
     now = _now()
     try:
         with open_connection() as conn:
-            existing = _find_by_identity(conn, name, base_url)
+            existing = _find_by_identity(conn, phone, name, base_url)
             if existing:
                 merged = _merge_models(
-                    _models_for(conn, existing["id"]), cleaned_models
+                    _models_for(conn, phone, existing["id"]), cleaned_models
                 )
                 final_key = (api_key or "").strip() or (existing["api_key"] or "")
                 conn.execute(
                     """
                     UPDATE llm_configs
                        SET name = %s, base_url = %s, api_key = %s, timeout = %s, updated_at = %s
-                     WHERE id = %s
+                     WHERE phone = %s AND id = %s
                     """,
-                    (name, base_url, final_key, int(timeout), now, existing["id"]),
+                    (name, base_url, final_key, int(timeout), now, phone, existing["id"]),
                 )
-                _replace_models(conn, existing["id"], merged)
-                row = _get_row(conn, existing["id"])
+                _replace_models(conn, phone, existing["id"], merged)
+                row = _get_row(conn, phone, existing["id"])
                 logger.info("供应商已存在，模型已合并：%s", existing["id"])
                 return _config_row(conn, row, reveal_key=False) if row else None
 
@@ -258,13 +292,13 @@ def create_config(
             conn.execute(
                 """
                 INSERT INTO llm_configs
-                    (id, name, base_url, api_key, timeout, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    (phone, id, name, base_url, api_key, timeout, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (config_id, name, base_url, api_key, int(timeout), now, now),
+                (phone, config_id, name, base_url, api_key, int(timeout), now, now),
             )
-            _replace_models(conn, config_id, cleaned_models)
-            row = _get_row(conn, config_id)
+            _replace_models(conn, phone, config_id, cleaned_models)
+            row = _get_row(conn, phone, config_id)
             return _config_row(conn, row, reveal_key=False) if row else None
     except Exception:
         logger.warning("大模型配置创建失败：%s", name, exc_info=True)
@@ -272,6 +306,7 @@ def create_config(
 
 
 def update_config(
+    phone: str,
     config_id: str,
     name: str,
     base_url: str,
@@ -279,13 +314,13 @@ def update_config(
     timeout: int,
     models: Optional[list[dict]],
 ) -> Optional[dict]:
-    """更新服务商配置；若改成与另一条同名 + 同 Base URL，则两条合并成一条。
+    """更新当前用户的服务商配置；若改成与另一条同名 + 同 Base URL，则两条合并成一条。
 
     api_key 为空或脱敏占位时保留原密钥。
     """
     try:
         with open_connection() as conn:
-            row = _get_row(conn, config_id)
+            row = _get_row(conn, phone, config_id)
             if not row:
                 return None
 
@@ -294,7 +329,7 @@ def update_config(
                 next_key = row["api_key"] or ""
 
             duplicate = _find_by_identity(
-                conn, name, base_url, exclude_id=config_id
+                conn, phone, name, base_url, exclude_id=config_id
             )
             if duplicate:
                 # 保留创建更早的那条（id 更稳定），另一条的模型并进来后删除
@@ -305,7 +340,7 @@ def update_config(
                 other_row = duplicate if keep_row["id"] == config_id else row
                 merged = _merge_models(
                     _clean_models(models),
-                    _models_for(conn, other_row["id"]),
+                    _models_for(conn, phone, other_row["id"]),
                 )
                 final_key = (
                     next_key or (keep_row["api_key"] or "") or (drop_row["api_key"] or "")
@@ -314,58 +349,66 @@ def update_config(
                     """
                     UPDATE llm_configs
                        SET name = %s, base_url = %s, api_key = %s, timeout = %s, updated_at = %s
-                     WHERE id = %s
+                     WHERE phone = %s AND id = %s
                     """,
-                    (name, base_url, final_key, int(timeout), _now(), keep_row["id"]),
+                    (name, base_url, final_key, int(timeout), _now(), phone, keep_row["id"]),
                 )
-                _replace_models(conn, keep_row["id"], merged)
+                _replace_models(conn, phone, keep_row["id"], merged)
                 if drop_row["id"] != keep_row["id"]:
                     conn.execute(
-                        "DELETE FROM llm_configs WHERE id = %s", (drop_row["id"],)
+                        "DELETE FROM llm_configs WHERE phone = %s AND id = %s",
+                        (phone, drop_row["id"]),
                     )
                     conn.execute(
-                        "DELETE FROM llm_models WHERE config_id = %s", (drop_row["id"],)
+                        "DELETE FROM llm_models WHERE phone = %s AND config_id = %s",
+                        (phone, drop_row["id"]),
                     )
                 logger.info(
                     "编辑后供应商重复，已合并：keep=%s drop=%s",
                     keep_row["id"],
                     drop_row["id"],
                 )
-                updated = _get_row(conn, keep_row["id"])
+                updated = _get_row(conn, phone, keep_row["id"])
                 return _config_row(conn, updated, reveal_key=False) if updated else None
 
             conn.execute(
                 """
                 UPDATE llm_configs
                    SET name = %s, base_url = %s, api_key = %s, timeout = %s, updated_at = %s
-                 WHERE id = %s
+                 WHERE phone = %s AND id = %s
                 """,
-                (name, base_url, next_key, int(timeout), _now(), config_id),
+                (name, base_url, next_key, int(timeout), _now(), phone, config_id),
             )
-            _replace_models(conn, config_id, _clean_models(models))
-            updated = _get_row(conn, config_id)
+            _replace_models(conn, phone, config_id, _clean_models(models))
+            updated = _get_row(conn, phone, config_id)
             return _config_row(conn, updated, reveal_key=False) if updated else None
     except Exception:
         logger.warning("大模型配置更新失败：%s", config_id, exc_info=True)
         return None
 
 
-def delete_config(config_id: str) -> bool:
-    """删除服务商配置及其模型；返回是否真的删掉了。"""
+def delete_config(phone: str, config_id: str) -> bool:
+    """删除当前用户的服务商配置及其模型；返回是否真的删掉了。"""
     try:
         with open_connection() as conn:
-            cursor = conn.execute("DELETE FROM llm_configs WHERE id = %s", (config_id,))
+            cursor = conn.execute(
+                "DELETE FROM llm_configs WHERE phone = %s AND id = %s",
+                (phone, config_id),
+            )
             removed = cursor.rowcount > 0
             # 两张表没有数据库级外键约束，这里显式清理，避免残留脏数据
-            conn.execute("DELETE FROM llm_models WHERE config_id = %s", (config_id,))
+            conn.execute(
+                "DELETE FROM llm_models WHERE phone = %s AND config_id = %s",
+                (phone, config_id),
+            )
         return removed
     except Exception:
         logger.warning("大模型配置删除失败：%s", config_id, exc_info=True)
         return False
 
 
-def get_runtime_model(model_id: str) -> Optional[dict]:
-    """解析「配置 id:模型 id」，返回调用大模型所需的完整参数；未命中返回 None。
+def get_runtime_model(phone: str, model_id: str) -> Optional[dict]:
+    """解析当前用户的「配置 id:模型 id」，返回调用大模型所需参数；未命中返回 None。
 
     返回结构：{"model": 模型名, "api_key": 密钥, "base_url": 接口地址, "timeout": 秒}
     只有后端内部使用，密钥不经过前端。
@@ -378,12 +421,15 @@ def get_runtime_model(model_id: str) -> Optional[dict]:
         return None
     try:
         with open_connection() as conn:
-            config = _get_row(conn, config_id)
+            config = _get_row(conn, phone, config_id)
             if not config:
                 return None
             model = conn.execute(
-                "SELECT name FROM llm_models WHERE config_id = %s AND id = %s",
-                (config_id, model_key),
+                """
+                SELECT name FROM llm_models
+                 WHERE phone = %s AND config_id = %s AND id = %s
+                """,
+                (phone, config_id, model_key),
             ).fetchone()
             if not model:
                 return None

@@ -9,9 +9,10 @@ import asyncio
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 
+from app.core.security import get_current_phone
 from app.storage import course_db, folder_db
 
 logger = logging.getLogger(__name__)
@@ -19,28 +20,32 @@ router = APIRouter(prefix="/courses", tags=["courses"])
 
 
 @router.get("")
-async def list_courses(page: int = 1, page_size: int = 10):
-    """分页倒序列出课件。"""
-    return await asyncio.to_thread(course_db.list_courses, page, page_size)
+async def list_courses(
+    page: int = 1,
+    page_size: int = 10,
+    phone: str = Depends(get_current_phone),
+):
+    """分页倒序列出当前用户的课件。"""
+    return await asyncio.to_thread(course_db.list_courses, phone, page, page_size)
 
 
 @router.get("/{course_id}")
-async def get_course(course_id: str):
-    """课件详情（含大纲/页面/音频/练习快照）。"""
-    record = await asyncio.to_thread(course_db.get_course, course_id)
+async def get_course(course_id: str, phone: str = Depends(get_current_phone)):
+    """当前用户的课件详情（含大纲/页面/音频/练习快照）。"""
+    record = await asyncio.to_thread(course_db.get_course, phone, course_id)
     if not record:
         raise HTTPException(status_code=404, detail="课件不存在")
     return record
 
 
 @router.delete("/{course_id}")
-async def delete_course(course_id: str):
-    """删除课件：删 DB 记录 + 落盘的课件 HTML 文件。"""
-    record = await asyncio.to_thread(course_db.get_course, course_id)
+async def delete_course(course_id: str, phone: str = Depends(get_current_phone)):
+    """删除当前用户的课件：删 DB 记录 + 落盘的课件 HTML 文件。"""
+    record = await asyncio.to_thread(course_db.get_course, phone, course_id)
     if not record:
         raise HTTPException(status_code=404, detail="课件不存在")
 
-    removed = await asyncio.to_thread(course_db.delete_course, course_id)
+    removed = await asyncio.to_thread(course_db.delete_course, phone, course_id)
 
     html_path = str(record.get("htmlPath") or "")
     if html_path:
@@ -50,15 +55,15 @@ async def delete_course(course_id: str):
             logger.warning("课件文件删除失败：%s", html_path, exc_info=True)
 
     # 同步清掉文件夹归属，避免分组里残留已删除的课件
-    await asyncio.to_thread(folder_db.remove_course, course_id)
+    await asyncio.to_thread(folder_db.remove_course, phone, course_id)
 
     return {"deleted": bool(removed), "id": course_id}
 
 
 @router.get("/{course_id}/html", response_class=HTMLResponse)
-async def get_course_html(course_id: str):
-    """直接返回课件 HTML 文本，前端新窗口打开即可学习。"""
-    record = await asyncio.to_thread(course_db.get_course, course_id)
+async def get_course_html(course_id: str, phone: str = Depends(get_current_phone)):
+    """直接返回当前用户的课件 HTML 文本，前端新窗口打开即可学习。"""
+    record = await asyncio.to_thread(course_db.get_course, phone, course_id)
     if not record:
         raise HTTPException(status_code=404, detail="课件不存在")
 

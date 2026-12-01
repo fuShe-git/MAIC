@@ -12,9 +12,10 @@ import asyncio
 import logging
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.core.security import get_current_phone
 from app.storage import llm_config_db
 
 logger = logging.getLogger(__name__)
@@ -85,19 +86,23 @@ def _clean_payload(payload: LlmConfigPayload) -> dict:
 
 
 @router.get("")
-async def list_configs():
-    """列出全部服务商配置（新建的在前，密钥脱敏）。"""
-    return await asyncio.to_thread(llm_config_db.list_configs)
+async def list_configs(phone: str = Depends(get_current_phone)):
+    """列出当前用户的服务商配置（新建的在前，密钥脱敏）。"""
+    return await asyncio.to_thread(llm_config_db.list_configs, phone)
 
 
 @router.post("")
-async def create_config(payload: LlmConfigPayload):
-    """新建服务商配置；首次创建必须提供 API Key。"""
+async def create_config(
+    payload: LlmConfigPayload,
+    phone: str = Depends(get_current_phone),
+):
+    """新建当前用户的服务商配置；首次创建必须提供 API Key。"""
     data = _clean_payload(payload)
     if not data["api_key"]:
         raise HTTPException(status_code=400, detail="请填写 API Key")
     config = await asyncio.to_thread(
         llm_config_db.create_config,
+        phone,
         data["name"],
         data["base_url"],
         data["api_key"],
@@ -110,11 +115,16 @@ async def create_config(payload: LlmConfigPayload):
 
 
 @router.put("/{config_id}")
-async def update_config(config_id: str, payload: LlmConfigPayload):
-    """更新服务商配置；apiKey 留空或传脱敏占位时保留数据库里的原密钥。"""
+async def update_config(
+    config_id: str,
+    payload: LlmConfigPayload,
+    phone: str = Depends(get_current_phone),
+):
+    """更新当前用户的服务商配置；apiKey 留空或传脱敏占位时保留数据库里的原密钥。"""
     data = _clean_payload(payload)
     config = await asyncio.to_thread(
         llm_config_db.update_config,
+        phone,
         config_id,
         data["name"],
         data["base_url"],
@@ -128,9 +138,9 @@ async def update_config(config_id: str, payload: LlmConfigPayload):
 
 
 @router.delete("/{config_id}")
-async def delete_config(config_id: str):
-    """删除服务商配置及其模型（前端选中的模型失效后会自动回退系统默认）。"""
-    deleted = await asyncio.to_thread(llm_config_db.delete_config, config_id)
+async def delete_config(config_id: str, phone: str = Depends(get_current_phone)):
+    """删除当前用户的服务商配置及其模型（前端选中的模型失效后会自动回退系统默认）。"""
+    deleted = await asyncio.to_thread(llm_config_db.delete_config, phone, config_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="大模型配置不存在")
     return {"deleted": True, "id": config_id}

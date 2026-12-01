@@ -24,6 +24,7 @@ import pymysql
 from pymysql.cursors import DictCursor
 
 from app.core.config import get_settings
+from app.core.ownership import DEFAULT_OWNER_PHONE
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     f"""
     CREATE TABLE IF NOT EXISTS courses (
         id           VARCHAR(64)  NOT NULL,
+        phone        VARCHAR(20)  NOT NULL DEFAULT '',
         topic        VARCHAR(512) NOT NULL DEFAULT '',
         created_at   VARCHAR(32)  NOT NULL DEFAULT '',
         status       VARCHAR(16)  NOT NULL DEFAULT 'done',
@@ -48,67 +50,74 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         page_json    LONGTEXT     NULL,
         audio_json   LONGTEXT     NULL,
         quiz_json    LONGTEXT     NULL,
-        PRIMARY KEY (id),
-        KEY idx_courses_created (created_at)
+        PRIMARY KEY (phone, id),
+        KEY idx_courses_phone_created (phone, created_at)
     ) {_TABLE_OPTIONS}
     """,
-    # 课件备注名：按文件 id 存用户自定义名称，和课件记录解耦
+    # 课件备注名：按「手机号 + 文件 id」存用户自定义名称，和课件记录解耦
     # （列表是按文件扫描出来的，历史文件可能没有 courses 记录）
     f"""
     CREATE TABLE IF NOT EXISTS course_remarks (
         id     VARCHAR(64)  NOT NULL,
+        phone  VARCHAR(20)  NOT NULL DEFAULT '',
         remark VARCHAR(512) NOT NULL DEFAULT '',
-        PRIMARY KEY (id)
+        PRIMARY KEY (phone, id)
     ) {_TABLE_OPTIONS}
     """,
     f"""
     CREATE TABLE IF NOT EXISTS folders (
         id         VARCHAR(64)  NOT NULL,
+        phone      VARCHAR(20)  NOT NULL DEFAULT '',
         name       VARCHAR(255) NOT NULL DEFAULT '',
         created_at VARCHAR(32)  NOT NULL DEFAULT '',
-        PRIMARY KEY (id),
-        KEY idx_folders_created (created_at)
+        PRIMARY KEY (phone, id),
+        KEY idx_folders_phone_created (phone, created_at)
     ) {_TABLE_OPTIONS}
     """,
-    # 一门课程最多归属一个文件夹（UNIQUE course_id 兜底）；
+    # 一门课程最多归属一个文件夹（UNIQUE phone + course_id 兜底）；
     # sort_order 自增，按插入顺序排列，移入即排到末尾。
     f"""
     CREATE TABLE IF NOT EXISTS folder_courses (
         folder_id  VARCHAR(64) NOT NULL,
         course_id  VARCHAR(64) NOT NULL,
+        phone      VARCHAR(20) NOT NULL DEFAULT '',
         sort_order BIGINT      NOT NULL AUTO_INCREMENT,
-        PRIMARY KEY (folder_id, course_id),
-        UNIQUE KEY idx_folder_courses_course (course_id),
-        UNIQUE KEY idx_folder_courses_sort (sort_order)
+        PRIMARY KEY (phone, folder_id, course_id),
+        UNIQUE KEY idx_folder_courses_course (phone, course_id),
+        UNIQUE KEY idx_folder_courses_sort (sort_order),
+        KEY idx_folder_courses_phone_folder (phone, folder_id, sort_order)
     ) {_TABLE_OPTIONS}
     """,
     f"""
     CREATE TABLE IF NOT EXISTS llm_configs (
         id         VARCHAR(64)  NOT NULL,
+        phone      VARCHAR(20)  NOT NULL DEFAULT '',
         name       VARCHAR(255) NOT NULL DEFAULT '',
         base_url   VARCHAR(512) NOT NULL DEFAULT '',
         api_key    VARCHAR(512) NOT NULL DEFAULT '',
         timeout    INT          NOT NULL DEFAULT 120,
         created_at VARCHAR(32)  NOT NULL DEFAULT '',
         updated_at VARCHAR(32)  NOT NULL DEFAULT '',
-        PRIMARY KEY (id),
-        KEY idx_llm_configs_created (created_at)
+        PRIMARY KEY (phone, id),
+        KEY idx_llm_configs_phone_created (phone, created_at)
     ) {_TABLE_OPTIONS}
     """,
     f"""
     CREATE TABLE IF NOT EXISTS llm_models (
         config_id  VARCHAR(64)  NOT NULL,
         id         VARCHAR(64)  NOT NULL,
+        phone      VARCHAR(20)  NOT NULL DEFAULT '',
         name       VARCHAR(255) NOT NULL DEFAULT '',
         sort_order INT          NOT NULL DEFAULT 0,
-        PRIMARY KEY (config_id, id),
-        KEY idx_llm_models_config (config_id, sort_order)
+        PRIMARY KEY (phone, config_id, id),
+        KEY idx_llm_models_phone_config (phone, config_id, sort_order)
     ) {_TABLE_OPTIONS}
     """,
-    # 向量化服务只有一个全局配置，用 CHECK (id = 1) 在数据库层面约束（MySQL 8.0.16+ 生效）
+    # 向量化配置按手机号各自一份：phone 唯一，未保存时回退 .env 平台默认值
     f"""
     CREATE TABLE IF NOT EXISTS embedding_config (
-        id         INT           NOT NULL,
+        id         INT           NOT NULL AUTO_INCREMENT,
+        phone      VARCHAR(20)   NOT NULL DEFAULT '',
         base_url   VARCHAR(512)  NOT NULL DEFAULT '',
         model      VARCHAR(191)  NOT NULL DEFAULT '',
         dimensions INT           NOT NULL DEFAULT 1024,
@@ -117,7 +126,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at VARCHAR(32)   NOT NULL DEFAULT '',
         updated_at VARCHAR(32)   NOT NULL DEFAULT '',
         PRIMARY KEY (id),
-        CONSTRAINT chk_embedding_single CHECK (id = 1)
+        UNIQUE KEY uniq_embedding_phone (phone)
     ) {_TABLE_OPTIONS}
     """,
     # 用户表：手机号全局唯一作为登录账号；密码只存 bcrypt 哈希，绝不落明文
@@ -259,13 +268,218 @@ def open_connection() -> Iterator[Connection]:
         conn.close()
 
 
+# 需要按手机号隔离的业务表；迁移时统一补 phone 字段并回填存量归属
+_PHONE_TABLES: tuple[str, ...] = (
+    "courses",
+    "course_remarks",
+    "folders",
+    "folder_courses",
+    "llm_configs",
+    "llm_models",
+    "embedding_config",
+)
+
+
+def _column_exists(conn: Connection, table: str, column: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 AS hit
+          FROM information_schema.columns
+         WHERE table_schema = DATABASE()
+           AND table_name = %s
+           AND column_name = %s
+         LIMIT 1
+        """,
+        (table, column),
+    ).fetchone()
+    return row is not None
+
+
+def _column_extra(conn: Connection, table: str, column: str) -> str:
+    row = conn.execute(
+        """
+        SELECT EXTRA AS extra
+          FROM information_schema.columns
+         WHERE table_schema = DATABASE()
+           AND table_name = %s
+           AND column_name = %s
+         LIMIT 1
+        """,
+        (table, column),
+    ).fetchone()
+    return str(row["extra"] or "").lower() if row else ""
+
+
+def _index_columns(conn: Connection, table: str, index_name: str) -> list[str]:
+    rows = conn.execute(
+        """
+        SELECT column_name
+          FROM information_schema.statistics
+         WHERE table_schema = DATABASE()
+           AND table_name = %s
+           AND index_name = %s
+         ORDER BY seq_in_index
+        """,
+        (table, index_name),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _ensure_primary(conn: Connection, table: str, columns: tuple[str, ...]) -> None:
+    """把主键调整为「手机号 + 原主键」，避免不同用户同 id 时互相覆盖。"""
+    if _index_columns(conn, table, "PRIMARY") == list(columns):
+        return
+    target = ", ".join(f"`{column}`" for column in columns)
+    conn.execute(
+        f"ALTER TABLE `{table}` DROP PRIMARY KEY, ADD PRIMARY KEY ({target})"
+    )
+    logger.info("数据隔离迁移：%s 主键已调整为 (%s)", table, ", ".join(columns))
+
+
+def _ensure_index(
+    conn: Connection,
+    table: str,
+    index_name: str,
+    columns: tuple[str, ...],
+    *,
+    unique: bool = False,
+) -> None:
+    """按目标列创建索引；同名索引列不一致时先删除再重建。"""
+    current = _index_columns(conn, table, index_name)
+    if current == list(columns):
+        return
+    if current:
+        conn.execute(f"ALTER TABLE `{table}` DROP INDEX `{index_name}`")
+    target = ", ".join(f"`{column}`" for column in columns)
+    kind = "UNIQUE KEY" if unique else "KEY"
+    conn.execute(f"ALTER TABLE `{table}` ADD {kind} `{index_name}` ({target})")
+    logger.info("数据隔离迁移：%s 已建立索引 %s", table, index_name)
+
+
+def _drop_check_constraints(conn: Connection, table: str) -> None:
+    """删除历史 CHECK 约束（MySQL 5.7 没有真正的 CHECK，查不到就跳过）。"""
+    try:
+        rows = conn.execute(
+            """
+            SELECT constraint_name
+              FROM information_schema.table_constraints
+             WHERE table_schema = DATABASE()
+               AND table_name = %s
+               AND constraint_type = 'CHECK'
+            """,
+            (table,),
+        ).fetchall()
+    except Exception:
+        logger.debug("读取 CHECK 约束失败，跳过：%s", table, exc_info=True)
+        return
+
+    for row in rows:
+        name = str(row[0])
+        try:
+            conn.execute(f"ALTER TABLE `{table}` DROP CHECK `{name}`")
+            logger.info("数据隔离迁移：%s 已删除 CHECK 约束 %s", table, name)
+        except Exception:
+            # MySQL 5.7 等版本不支持 DROP CHECK；约束本身也不生效，不影响后续迁移
+            logger.debug("删除 CHECK 约束失败，忽略：%s.%s", table, name, exc_info=True)
+
+
+def _migrate_phone_columns(conn: Connection) -> None:
+    """给存量业务表补 phone 字段，并把已有数据统一归到默认手机号。"""
+    for table in _PHONE_TABLES:
+        if not _column_exists(conn, table, "phone"):
+            conn.execute(
+                f"ALTER TABLE `{table}` ADD COLUMN phone VARCHAR(20) NOT NULL DEFAULT ''"
+            )
+            logger.info("数据隔离迁移：%s 已增加 phone 字段", table)
+        conn.execute(
+            f"UPDATE `{table}` SET phone = %s WHERE phone IS NULL OR phone = ''",
+            (DEFAULT_OWNER_PHONE,),
+        )
+
+
+def _migrate_embedding_config(conn: Connection) -> None:
+    """把全局唯一向量配置改为按手机号唯一，并保留存量配置给默认用户。"""
+    _drop_check_constraints(conn, "embedding_config")
+
+    if "auto_increment" not in _column_extra(conn, "embedding_config", "id"):
+        conn.execute(
+            "ALTER TABLE embedding_config MODIFY COLUMN id INT NOT NULL AUTO_INCREMENT"
+        )
+        logger.info("数据隔离迁移：embedding_config.id 已改为自增")
+
+    _ensure_index(
+        conn,
+        "embedding_config",
+        "uniq_embedding_phone",
+        ("phone",),
+        unique=True,
+    )
+
+
+def _migrate_primary_keys(conn: Connection) -> None:
+    """主键加入 phone；并修正依赖课程唯一性的历史索引。"""
+    _ensure_primary(conn, "courses", ("phone", "id"))
+    _ensure_primary(conn, "course_remarks", ("phone", "id"))
+    _ensure_primary(conn, "folders", ("phone", "id"))
+    _ensure_primary(conn, "folder_courses", ("phone", "folder_id", "course_id"))
+    _ensure_primary(conn, "llm_configs", ("phone", "id"))
+    _ensure_primary(conn, "llm_models", ("phone", "config_id", "id"))
+
+
+def _migrate_indexes(conn: Connection) -> None:
+    """补齐按手机号查询 / 排序需要的索引。"""
+    _ensure_index(conn, "courses", "idx_courses_phone_created", ("phone", "created_at"))
+    _ensure_index(conn, "folders", "idx_folders_phone_created", ("phone", "created_at"))
+    _ensure_index(
+        conn,
+        "folder_courses",
+        "idx_folder_courses_course",
+        ("phone", "course_id"),
+        unique=True,
+    )
+    _ensure_index(
+        conn,
+        "folder_courses",
+        "idx_folder_courses_phone_folder",
+        ("phone", "folder_id", "sort_order"),
+    )
+    _ensure_index(
+        conn,
+        "llm_configs",
+        "idx_llm_configs_phone_created",
+        ("phone", "created_at"),
+    )
+    _ensure_index(
+        conn,
+        "llm_models",
+        "idx_llm_models_phone_config",
+        ("phone", "config_id", "sort_order"),
+    )
+
+
+def _migrate_schema(conn: Connection) -> None:
+    """把旧版本全局表迁移为按手机号隔离；每一步失败只记日志，便于逐项排查。"""
+    steps = (
+        ("phone 字段与存量归属", _migrate_phone_columns),
+        ("向量化配置", _migrate_embedding_config),
+        ("主键", _migrate_primary_keys),
+        ("索引", _migrate_indexes),
+    )
+    for label, step in steps:
+        try:
+            step(conn)
+        except Exception:
+            logger.error("数据隔离迁移失败（%s），请手工检查数据库", label, exc_info=True)
+
+
 def init_db() -> bool:
-    """创建业务表（应用启动时执行一次）；失败只记错误日志，不携带密码。"""
+    """创建业务表并执行可重复运行的数据隔离迁移；失败只记错误日志，不携带密码。"""
     settings = get_settings()
     try:
         with open_connection() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            _migrate_schema(conn)
     except Exception:
         logger.error(
             "业务数据库初始化失败（%s:%s/%s），请检查 DB_* 配置、库是否已创建、账号是否有建表权限",
