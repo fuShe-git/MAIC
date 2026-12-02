@@ -32,12 +32,22 @@ python -m compileall -q app main.py
 
 目标机器用虚拟环境安装依赖：`pip install -r requirements.txt`。运行期产生的 `outputs/` 和本地 `.env` 不进入发布包。
 
-### 4. 组装发布包
+### 4. 一键打包
 
-建议目录结构：
+```powershell
+npm run package                  # 输出 projectList/maic-release.zip（不带版本号）
+npm run package -- -Version 0.2  # 需要版本号时：projectList/maic-release-0.2.zip
+npm run package -- -SkipBuild    # 复用现有 dist/，只重新组装压缩
+```
+
+脚本为 `scripts/package.ps1`，它会依次执行：`npm ci`（缺 `node_modules` 时）→ `npm run lint:package` → `npm run build` → 组装发布目录 → 压缩。**最终 zip 固定输出到 `projectList/`**，同名文件会被覆盖；该目录已在 `.gitignore` 中忽略，不进版本库。
+
+> 打包用 `lint:package`（配置见 `eslint.config.package.js`）：它只把「声明了但未使用」类规则（`@typescript-eslint/no-unused-vars`）降为忽略，其他 ESLint 报错仍会中断打包。日常 `npm run lint` 保持原样，不受影响。
+
+发布包结构（zip 根目录直接展开，不再多一层目录）：
 
 ```
-maic-release/
+maic-release.zip
 ├── dist/                       # 前端静态产物
 ├── server/                     # 后端代码
 │   ├── app/
@@ -50,7 +60,7 @@ maic-release/
     └── nginx.conf.example      # 反代示例（含 SSE 关缓冲配置）
 ```
 
-打包时排除：`node_modules/`、`server/outputs/`、`server/.env`、`__pycache__/`、`*.pyc`、`.git/`、`.codebuddy/`。
+打包时排除：`node_modules/`、`server/outputs/`、`server/resource/`、`server/.env`、`__pycache__/`、`*.pyc`、`.venv/`、`.git/`、`.codebuddy/`。
 
 ### 5. 目标机器配置
 

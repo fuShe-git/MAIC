@@ -37,3 +37,5 @@ dist-ssr
 # 打包发布产物
 maic-release.zip
 maic-release/
+# 发布包输出目录（scripts/package.ps1 生成，整目录不入库）
+/projectList/
