@@ -35,7 +35,7 @@ export interface LecturePlayerProps {
   onBack: () => void
 }
 
-/** 课件 HTML 体积大（1~2MB 含 base64 音频），超过该时长仍未加载视为失败并降级 */
+/** 课件 HTML 已改为音频 OSS 直链，体积通常只有几十 KB；保留超时容错应对弱网 */
 const LOAD_TIMEOUT_MS = 15_000
 /** 轮询课件内部页码 / 播放态的间隔 */
 const POLL_MS = 400

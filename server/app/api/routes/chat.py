@@ -54,6 +54,7 @@ from app.core.task_events import task_events
 from app.core.user_context import reset_current_phone, set_current_phone
 from app.storage import course_db, task_db
 from app.tools.audioCreate import tts_save
+from app.tools.audioOss import attach_audio_urls
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
 from app.tools.videoExport import estimate_duration, read_duration
 
@@ -1130,6 +1131,10 @@ async def _retry_failed_pages(
     topic = str(snapshot.get("topic") or "").strip()
     course_id = str(snapshot.get("courseId") or "")
     course_html_path = str(snapshot.get("courseHtml") or "")
+    # 重试写回原课件时复用原 id；没有 id 时用课件文件 stem，避免 OSS 目录与删除前缀对不上
+    target_course_id = course_id or (
+        Path(course_html_path).stem if course_html_path else uuid4().hex
+    )
 
     # 目标 ind：请求指定 > 失败清单
     failed_rows = [
@@ -1225,9 +1230,14 @@ async def _retry_failed_pages(
         if isinstance(m, dict) and audios_by_ind.get(int(m.get("ind") or 0))
     ]
 
-    # 音频在课件组装后已清理；非目标页文件若已丢失，按快照讲稿补合成，避免重试后丢旁白
+    # 音频在课件组装后已清理；非目标页若本地文件已丢失，按快照讲稿补合成，避免重试后丢旁白
     for item in new_audios:
-        if not isinstance(item, dict) or Path(str(item.get("audio_path") or "")).is_file():
+        if not isinstance(item, dict):
+            continue
+        # 已上传 OSS 的音频（非目标页）直接复用直链，不再重复合成 TTS
+        if str(item.get("audio_url") or "").startswith(("http://", "https://")):
+            continue
+        if Path(str(item.get("audio_path") or "")).is_file():
             continue
         ind = int(item.get("ind") or 0)
         script = _clean_script(str(item.get("context") or ""))
@@ -1253,6 +1263,9 @@ async def _retry_failed_pages(
         except Exception as exc:
             logger.warning("第 %s 页音频补合成失败，该页将无旁白：%s", ind, exc)
 
+    # 重组装前上传音频：目标页新合成的会上传，非目标页复用已有直链
+    new_audios = await asyncio.to_thread(attach_audio_urls, target_course_id, new_audios)
+
     # 重组装：写回原课件文件（URL 稳定），保留练习片段
     course_html = build_course_html(topic, new_pages, new_audios)
     course_html = _append_quiz_section(course_html, _quiz_section(quiz_list))
@@ -1261,7 +1274,7 @@ async def _retry_failed_pages(
     else:
         video_dir = user_videos_dir(phone)
         video_dir.mkdir(parents=True, exist_ok=True)
-        course_html_path = str(video_dir / f"{uuid4().hex}.html")
+        course_html_path = str(video_dir / f"{target_course_id}.html")
         Path(course_html_path).write_text(course_html, encoding="utf-8")
     cleanup_audio_outputs(phone)
 
@@ -1276,6 +1289,7 @@ async def _retry_failed_pages(
         audioList=new_audios,
         failedPages=remaining,
         courseHtml=course_html_path,
+        courseId=target_course_id,
         selectedTheme=selected_theme,
     )
     # 保留原记录的创建时间与 id，状态随失败清单变化
@@ -1287,7 +1301,7 @@ async def _retry_failed_pages(
         await asyncio.to_thread(
             lambda: course_db.save_course(
                 phone,
-                course_id=course_id or uuid4().hex,
+                course_id=target_course_id,
                 topic=topic,
                 created_at=(record or {}).get("createdAt") or "",
                 status="partial" if remaining else "done",

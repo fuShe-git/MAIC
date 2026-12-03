@@ -21,6 +21,7 @@ from app.agent.nodes import _emit, localized
 from app.agent.sessions import get_snapshot, save_snapshot, update_snapshot
 from app.core.paths import user_videos_dir
 from app.storage import course_db
+from app.tools.audioOss import attach_audio_urls
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
 
 logger = logging.getLogger(__name__)
@@ -319,7 +320,10 @@ async def assemble_agent(state: dict) -> dict:
     video_dir.mkdir(parents=True, exist_ok=True)
     uid = uuid4().hex
 
-    # 1. 组装课件 HTML（每页 base64 音频 + 固定播放 JS），课件末尾附加课后练习
+    # 0. 旁白音频上传 OSS，HTML 里只写直链（OSS 未配置时内部跳过，组装层回退 base64）
+    audios = await asyncio.to_thread(attach_audio_urls, uid, audios)
+
+    # 1. 组装课件 HTML（每页 OSS 音频直链 + 固定播放 JS），课件末尾附加课后练习
     course_html = build_course_html(topic, pages, audios)
     course_html = _append_quiz_section(course_html, _quiz_section(quiz_list))
     course_path = video_dir / f"{uid}.html"

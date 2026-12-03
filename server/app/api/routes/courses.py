@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 
 from app.core.security import get_current_phone
 from app.storage import course_db, folder_db
+from app.tools.audioOss import delete_course_audios
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/courses", tags=["courses"])
@@ -53,6 +54,14 @@ async def delete_course(course_id: str, phone: str = Depends(get_current_phone))
             await asyncio.to_thread(Path(html_path).unlink, missing_ok=True)
         except Exception:
             logger.warning("课件文件删除失败：%s", html_path, exc_info=True)
+
+    # 清理 OSS 旁白：DB 记录的 key 精确删 + 按课件前缀兜底；失败只记日志，不阻断删除
+    try:
+        await asyncio.to_thread(
+            delete_course_audios, course_id, record.get("audioList") or []
+        )
+    except Exception:
+        logger.warning("课件音频清理失败：%s", course_id, exc_info=True)
 
     # 同步清掉文件夹归属，避免分组里残留已删除的课件
     await asyncio.to_thread(folder_db.remove_course, phone, course_id)

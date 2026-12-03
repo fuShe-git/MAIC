@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from app.core.paths import user_audio_dir, user_videos_dir
 from app.core.security import get_asset_phone, get_current_phone
 from app.storage import course_db, folder_db, task_db
+from app.tools.audioOss import delete_course_audios
 from app.tools.pptExport import export_pptx
 
 logger = logging.getLogger(__name__)
@@ -330,6 +331,9 @@ async def delete_generated_file(file_name: str, phone: str = Depends(get_current
     if not await asyncio.to_thread(html_path.is_file):
         raise HTTPException(status_code=404, detail="课件文件不存在")
 
+    # 先读资产库记录拿音频快照（含 OSS key），删除课件时一并清理旁白
+    record = await asyncio.to_thread(course_db.get_course, phone, html_path.stem)
+
     def _remove_files() -> None:
         html_path.unlink(missing_ok=True)
         # 封面缓存与历史 PPTX 缓存与该课件一一对应，一并清掉避免残留
@@ -341,6 +345,14 @@ async def delete_generated_file(file_name: str, phone: str = Depends(get_current
     except Exception:
         logger.warning("课件文件删除失败：%s", html_path, exc_info=True)
         raise HTTPException(status_code=500, detail="课件文件删除失败")
+
+    # 清理 OSS 旁白：DB 记录的 key 精确删 + 按课件前缀兜底；失败只记日志，不阻断删除
+    try:
+        await asyncio.to_thread(
+            delete_course_audios, html_path.stem, (record or {}).get("audioList") or []
+        )
+    except Exception:
+        logger.warning("课件音频清理失败：%s", html_path.stem, exc_info=True)
 
     # 资产库记录删除失败只记日志：文件已经没了，前端列表会正常刷新
     await asyncio.to_thread(course_db.delete_course, phone, html_path.stem)

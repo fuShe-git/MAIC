@@ -40,7 +40,11 @@ class ThemeTemplate(TypedDict):
 
 
 class AudioModule(TypedDict):
-    """一个模块对应的音频数据，ind 与 CatalogModule.ind 对应。"""
+    """一个模块对应的音频数据，ind 与 CatalogModule.ind 对应。
+
+    运行时还会附加 audio_url / audio_key（OSS 直链与对象 key）；这两个键可选，
+    不在类型里声明，避免旧快照构造时缺键。audio_url 为空时按无旁白兜底。
+    """
 
     ind: int        # 序号，与 catalogList 中对应模块的 ind 一致
     context: str    # 清洗后的口播台词（多个知识点讲稿按顺序拼接）

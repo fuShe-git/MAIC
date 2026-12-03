@@ -3,7 +3,8 @@
 组装策略：
     - 每页都是完整 HTML 文档，这里原样塞进 <iframe srcdoc>，天然隔离各页样式与脚本，
       互不干扰（下期接 <video> 素材也无需改动组装逻辑）；
-    - 旁白 mp3 以 base64 data URI 内嵌，课件单文件自包含，双击即可播放；
+    - 旁白 mp3 已上传阿里云 OSS 时，HTML 只存公共读直链，体积不再随音频膨胀；
+      OSS 未配置（本地开发）时回退旧的 base64 data URI 内嵌，课件仍可离线播放；
     - 播放控制是固定的原生 JS 模板（不经大模型）：播放/暂停切换，音频播完自动翻页，可手动上下页。
 
 对外可用函数：
@@ -17,6 +18,7 @@ from html import escape
 from pathlib import Path
 
 from app.core.paths import user_audio_dir
+from app.tools.audioOss import oss_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -233,8 +235,18 @@ def build_course_html(topic: str, pages: list[dict], audios: list[dict]) -> str:
     for index, page in enumerate(pages):
         ind = int(page.get("ind") or index + 1)
         audio = audio_by_ind.get(ind, {})
-        uri = _audio_data_uri(audio.get("audio_path") or "")
+        url = str(audio.get("audio_url") or "").strip()
         duration = float(audio.get("duration") or 0)
+        if url:
+            # OSS 公共读直链：HTML 只存 URL，体积不再随音频增长
+            uri = escape(url, quote=True)
+        elif oss_enabled():
+            # OSS 已启用但该页上传失败：按无旁白处理，时长置 0 让播放器走 8 秒兜底翻页
+            uri = ""
+            duration = 0
+        else:
+            # OSS 未配置（本地开发）：保留旧的 base64 内嵌，课件仍可离线播放
+            uri = _audio_data_uri(audio.get("audio_path") or "")
         srcdoc = escape(str(page.get("htmlpage") or ""), quote=True)
         frames.append(
             '<iframe class="page" data-ind="{}" data-duration="{:.2f}" data-audio="{}" '
@@ -250,7 +262,7 @@ def build_course_html(topic: str, pages: list[dict], audios: list[dict]) -> str:
 
 
 def cleanup_audio_outputs(phone: str) -> None:
-    """删除当前用户的中间音频目录（课件已内嵌 base64，不再需要）。
+    """删除当前用户的中间音频目录（音频已上传 OSS 或已内嵌，本地副本不再需要）。
 
     只清理该用户自己的目录，避免 A 用户生成时删掉 B 用户正在用的音频。
     清理失败只记日志，不影响已生成的课件。

@@ -82,6 +82,28 @@ class Settings(BaseSettings):
     # 联网搜索密钥（讨论在课件不足时使用）
     tavily_api_key: str = ""
 
+    # ---------- 阿里云 OSS（课件旁白音频） ----------
+    # Bucket 为公共读：上传后直接以公网 URL 播放，无需签名 URL；
+    # 四项（key id / secret / bucket / endpoint）齐全才启用，缺省时回退旧的 base64 内嵌。
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    oss_bucket: str = ""
+    oss_endpoint: str = ""
+    # 音频公网访问前缀，形如 https://<bucket>.<endpoint>；留空时按 bucket + endpoint 自动拼
+    oss_public_base_url: str = ""
+    # OSS 内音频目录前缀
+    oss_audio_prefix: str = "audio"
+
+    @property
+    def oss_enabled(self) -> bool:
+        """OSS 配置是否齐全；缺任一必需项时不启用，由组装层回退 base64。"""
+        return bool(
+            self.oss_access_key_id
+            and self.oss_access_key_secret
+            and self.oss_bucket
+            and self.oss_endpoint
+        )
+
     @property
     def cors_origin_list(self) -> list[str]:
         """把逗号分隔的字符串拆成列表，并去掉空白项。"""
