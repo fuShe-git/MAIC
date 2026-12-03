@@ -5,7 +5,6 @@ import type { Lang, MessageKey } from '../i18n/messages'
 import {
   deleteGeneratedFile,
   exportGeneratedPptx,
-  generatedCoverUrl,
   renameGeneratedFile,
 } from '../api/generated'
 import type { GeneratedCourse } from '../api/generated'
@@ -208,11 +207,6 @@ export default function HistorySection({
   // 拖拽中的课件 id / 悬停中的文件夹 id（用于高亮落点）
   const [draggingId, setDraggingId] = useState('')
   const [dragOverFolderId, setDragOverFolderId] = useState('')
-  // 封面异步加载状态：loaded 控制淡入，failed 时退回渐变占位
-  const [loadedCovers, setLoadedCovers] = useState<Record<string, true>>({})
-  const [failedCovers, setFailedCovers] = useState<Record<string, true>>({})
-  // 已结算（加载完成或失败）的封面数量：封面在服务端要现渲染，串行排队避免占满连接
-  const [settledCount, setSettledCount] = useState(0)
   // 「移动到文件夹」下拉：打开菜单的课件 id
   const [menuId, setMenuId] = useState('')
   // 行内重命名：正在改名的课件 id 与草稿值
@@ -276,12 +270,6 @@ export default function HistorySection({
     return pool.filter((item) => (item.remark || item.topic).toLowerCase().includes(trimmedKeyword))
   }, [items, folderCourses, activeFolder, trimmedKeyword])
 
-  // 封面加载顺序：搜索态按结果顺序，否则按当前视图要展示的卡片顺序
-  const loadOrder = useMemo(() => {
-    const list = searchedCourses ?? (activeFolder ? folderCourses : standalone)
-    return new Map(list.map((course, index) => [course.id, index]))
-  }, [searchedCourses, activeFolder, folderCourses, standalone])
-
   /** 重新拉取文件夹：接口失败后用它回滚到服务端真实状态 */
   async function refreshFolders(): Promise<void> {
     try {
@@ -338,13 +326,6 @@ export default function HistorySection({
     const timer = window.setTimeout(() => setToast(''), 3200)
     return () => window.clearTimeout(timer)
   }, [toast])
-
-  /** 封面加载结束：成功记淡入、失败记占位，并放行下一张 */
-  const settleCover = (id: string, ok: boolean) => {
-    if (ok) setLoadedCovers((prev) => ({ ...prev, [id]: true }))
-    else setFailedCovers((prev) => ({ ...prev, [id]: true }))
-    setSettledCount((prev) => prev + 1)
-  }
 
   /** 课件展示名：备注名优先，否则用课件标题 */
   function displayName(course: GeneratedCourse): string {
@@ -681,11 +662,8 @@ export default function HistorySection({
       )
     }
 
-    const failed = Boolean(failedCovers[course.id])
-    const loadedCover = Boolean(loadedCovers[course.id])
-    const position = loadOrder.get(course.id) ?? 0
-    // 串行加载：前一张结算后才发起下一张，避免多个渲染请求同时挂起
-    const shouldLoad = !failed && (loadedCover || position <= settledCount)
+    // 生成时已上传 OSS：直接渲染公网地址；旧课件没有封面则显示渐变占位
+    const coverUrl = course.coverUrl || ''
     const name = displayName(course)
     const menuOpen = menuId === course.id
     const renaming = renamingId === course.id
@@ -718,15 +696,16 @@ export default function HistorySection({
         }}
         title={`${name} · ${t('history.open')}`}
       >
-        <div className={`history-cover ${failed ? 'is-fallback' : ''}`}>
-          {shouldLoad ? (
+        <div className={`history-cover ${coverUrl ? '' : 'is-fallback'}`}>
+          {coverUrl ? (
             <img
-              className={`history-cover-img ${loadedCover ? 'is-loaded' : ''}`}
-              src={generatedCoverUrl(course.fileName)}
+              className="history-cover-img is-loaded"
+              src={coverUrl}
               alt=""
               draggable={false}
-              onLoad={() => settleCover(course.id, true)}
-              onError={() => settleCover(course.id, false)}
+              onError={(event) => {
+                event.currentTarget.style.display = 'none'
+              }}
             />
           ) : null}
           <span className="history-cover-play" aria-hidden="true">
@@ -898,7 +877,7 @@ export default function HistorySection({
     const courseList = folder.courseIds
       .map((id) => courseById.get(id))
       .filter((course): course is GeneratedCourse => Boolean(course))
-    const coverCourse = courseList[0]
+    const coverUrl = courseList[0]?.coverUrl || ''
     const dragOver = dragOverFolderId === folder.id
     const menuOpen = folderMenuId === folder.id
     const renaming = renamingFolderId === folder.id
@@ -944,8 +923,16 @@ export default function HistorySection({
         }}
       >
         <div className="history-cover history-folder-cover">
-          {coverCourse ? (
-            <img className="history-cover-img is-loaded" src={generatedCoverUrl(coverCourse.fileName)} alt="" draggable={false} />
+          {coverUrl ? (
+            <img
+              className="history-cover-img is-loaded"
+              src={coverUrl}
+              alt=""
+              draggable={false}
+              onError={(event) => {
+                event.currentTarget.style.display = 'none'
+              }}
+            />
           ) : (
             <span className="history-folder-icon" aria-hidden="true">
               <FolderIcon />

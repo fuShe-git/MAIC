@@ -1,5 +1,8 @@
 """课件组装子 agent（迁自旧 html_audio_assemble）+ quizList 追加 + MySQL 快照落库。
 
+常规课件组装完成后会把第一页 HTML 截图上传 OSS，并把公网地址写入资产库，
+历史列表直接渲染该地址，不再按需调用封面截图接口。
+
 - 常规：页面 + 音频组装成自包含课件 HTML，课件末尾附加课后练习，落盘并写资产库；
   练习默认隐藏，讲解播完后弹出「是否进入课后练习」确认，确认后才显示交互表单；
 - quiz_only 意图（新增能力 3）：把测验模块追加到历史课件 HTML 并更新同一条 DB 记录；
@@ -11,6 +14,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -21,11 +25,17 @@ from app.agent.nodes import _emit, localized
 from app.agent.sessions import get_snapshot, save_snapshot, update_snapshot
 from app.core.paths import user_videos_dir
 from app.storage import course_db
-from app.tools.audioOss import attach_audio_urls
+from app.tools.audioOss import attach_audio_urls, oss_enabled, upload_cover_bytes
 from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
 
 logger = logging.getLogger(__name__)
 
+# 封面与大纲缩略图保持同一 16:9 视口；失败时重试 2 次后静默降级
+_COVER_VIEWPORT = (1280, 720)
+_COVER_TIMEOUT = 25.0
+_COVER_ATTEMPTS = 3
+_COVER_RETRY_DELAY = 0.5
+_SCRIPT_RE = re.compile(r"<script\b[\s\S]*?</script>", re.IGNORECASE)
 
 _QUIZ_START = "<!-- QUIZ_SECTION_START -->"
 _QUIZ_END = "<!-- QUIZ_SECTION_END -->"
@@ -329,6 +339,8 @@ async def assemble_agent(state: dict) -> dict:
     course_path = video_dir / f"{uid}.html"
     course_path.write_text(course_html, encoding="utf-8")
     cleanup_audio_outputs(phone)
+    # 封面失败不阻断课件交付：build_course_cover 内部已重试并降级为空串
+    cover_url, cover_key = await build_course_cover(pages, uid)
     _emit("assemble", "done", message="课件组装完成")
 
     # 2. 写资产库快照（to_thread 包裹同步 MySQL 调用）；失败页非空标记 partial
@@ -345,6 +357,8 @@ async def assemble_agent(state: dict) -> dict:
         page_list=pages,
         audio_list=audios,
         quiz_list=quiz_list,
+        cover_url=cover_url,
+        cover_key=cover_key,
     )
     save_snapshot(
         phone,
@@ -358,6 +372,8 @@ async def assemble_agent(state: dict) -> dict:
             "selectedTheme": theme,
             "courseId": uid,
             "courseHtml": str(course_path),
+            "coverUrl": cover_url,
+            "coverKey": cover_key,
         },
     )
 
@@ -464,6 +480,41 @@ async def _assemble_quiz_only(
         },
     )
     return {"courseHtml": str(course_path), "videoUrl": "", "stageDone": {"assemble": True}}
+
+
+async def build_course_cover(pages: list[dict], course_id: str) -> tuple[str, str]:
+    """把第一页 HTML 截成 PNG 并上传 OSS，返回 (公网 URL, 对象 key)。
+
+    与左侧大纲缩略图一致：先去掉 script，避免脚本自动播放/交互影响截图。
+    OSS 未配置时直接跳过；截图或上传任一失败都重试 2 次（共 3 次），
+    全部失败返回空串，调用方照常生成课件。
+    """
+    first = pages[0] if pages else {}
+    html = _SCRIPT_RE.sub("", str(first.get("htmlpage") or "")).strip()
+    if not html or not str(course_id or "").strip() or not oss_enabled():
+        return "", ""
+
+    from app.tools.htmlCheck import html_to_screenshot
+
+    for attempt in range(1, _COVER_ATTEMPTS + 1):
+        try:
+            png, _metrics = await html_to_screenshot(
+                html,
+                viewport=_COVER_VIEWPORT,
+                full_page=False,
+                timeout=_COVER_TIMEOUT,
+            )
+            url, key = await asyncio.to_thread(upload_cover_bytes, png, course_id)
+            if url:
+                return url, key
+            logger.warning("课件封面上传失败（第 %s/%s 次）", attempt, _COVER_ATTEMPTS)
+        except Exception as exc:
+            logger.warning(
+                "课件封面生成失败（第 %s/%s 次）：%s", attempt, _COVER_ATTEMPTS, exc
+            )
+        if attempt < _COVER_ATTEMPTS:
+            await asyncio.sleep(_COVER_RETRY_DELAY * attempt)
+    return "", ""
 
 
 async def _save_course_record(phone: str, **fields) -> None:

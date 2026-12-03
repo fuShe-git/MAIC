@@ -10,6 +10,8 @@ export interface CourseItem {
   status: 'done' | 'partial'
   pageCount: number
   htmlPath: string
+  coverUrl?: string
+  coverKey?: string
   catalogList?: Array<Record<string, unknown>>
   pageList?: PageItem[]
   audioList?: Array<Record<string, unknown>>

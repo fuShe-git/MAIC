@@ -34,7 +34,11 @@ from app.agent.agent import (
     set_llm_config,
     set_output_lang,
 )
-from app.agent.agents.assemble_agent import _append_quiz_section, _quiz_section
+from app.agent.agents.assemble_agent import (
+    _append_quiz_section,
+    _quiz_section,
+    build_course_cover,
+)
 from app.agent.agents.intent_agent import intent_agent
 from app.agent.agents.safety_agent import check_text
 from app.agent.agents.theme_agent import generate_theme_templates
@@ -1278,6 +1282,12 @@ async def _retry_failed_pages(
         Path(course_html_path).write_text(course_html, encoding="utf-8")
     cleanup_audio_outputs(phone)
 
+    # 第一页被重试时同步刷新封面；失败则传空串，写库时保留旧封面
+    cover_url, cover_key = "", ""
+    first_ind = int(catalog[0].get("ind") or 1) if catalog and isinstance(catalog[0], dict) else 1
+    if first_ind in set(targets):
+        cover_url, cover_key = await build_course_cover(new_pages, target_course_id)
+
     # 刷新快照与资产库（to_thread 包裹同步 MySQL 调用）
     remaining = [
         row for row in failed_rows if int(row.get("ind") or -1) not in set(targets)
@@ -1311,8 +1321,14 @@ async def _retry_failed_pages(
                 page_list=new_pages,
                 audio_list=new_audios,
                 quiz_list=quiz_list,
+                cover_url=cover_url,
+                cover_key=cover_key,
             )
         )
+        if cover_url:
+            sessions.update_snapshot(
+                phone, session_id, coverUrl=cover_url, coverKey=cover_key
+            )
     except Exception:
         logger.warning("重试后资产库刷新失败", exc_info=True)
 

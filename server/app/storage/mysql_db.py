@@ -46,6 +46,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         status       VARCHAR(16)  NOT NULL DEFAULT 'done',
         page_count   INT          NOT NULL DEFAULT 0,
         html_path    VARCHAR(512) NOT NULL DEFAULT '',
+        cover_url    VARCHAR(512) NOT NULL DEFAULT '',
+        cover_key    VARCHAR(512) NOT NULL DEFAULT '',
         catalog_json LONGTEXT     NULL,
         page_json    LONGTEXT     NULL,
         audio_json   LONGTEXT     NULL,
@@ -423,6 +425,16 @@ def _migrate_phone_columns(conn: Connection) -> None:
         )
 
 
+def _migrate_cover_columns(conn: Connection) -> None:
+    """给存量 courses 表补封面 URL 与对象 key 字段。"""
+    for column in ("cover_url", "cover_key"):
+        if not _column_exists(conn, "courses", column):
+            conn.execute(
+                f"ALTER TABLE `courses` ADD COLUMN `{column}` VARCHAR(512) NOT NULL DEFAULT ''"
+            )
+            logger.info("课件表已增加封面字段：%s", column)
+
+
 def _migrate_embedding_config(conn: Connection) -> None:
     """把全局唯一向量配置改为按手机号唯一，并保留存量配置给默认用户。"""
     _drop_check_constraints(conn, "embedding_config")
@@ -499,6 +511,7 @@ def _migrate_schema(conn: Connection) -> None:
     """把旧版本全局表迁移为按手机号隔离；每一步失败只记日志，便于逐项排查。"""
     steps = (
         ("phone 字段与存量归属", _migrate_phone_columns),
+        ("封面字段", _migrate_cover_columns),
         ("向量化配置", _migrate_embedding_config),
         ("主键", _migrate_primary_keys),
         ("索引", _migrate_indexes),

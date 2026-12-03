@@ -1,17 +1,23 @@
-"""课件旁白音频上传阿里云 OSS，替代把 mp3 转 base64 塞进课件 HTML。
+"""课件旁白音频与首屏封面上传阿里云 OSS。
+
+音频部分替代把 mp3 转 base64 塞进课件 HTML；封面部分在生成课件时
+把第一页 PNG 上传到独立目录，历史列表直接渲染公网 URL，不再按需截图。
 
 设计约定：
-- 对象 key 固定为 `{OSS_AUDIO_PREFIX}/{course_id}/{ind}.mp3`。课件 id 是 32 位随机
-  hex、全局唯一，因此删除课件时按该前缀清理不会误删别的课件，也不在 key 里暴露手机号；
-- Bucket 为公共读：上传后直接拼公网 URL 写进 HTML，浏览器无需签名即可播放；
-- 上传失败自动重试 2 次（共 3 次尝试），仍失败则该页无旁白，由播放器按 data-duration
-  静默翻页兜底，不阻断课件生成；
-- OSS 未配置（本地开发）时安全降级：不报错、不改数据，由组装层回退 base64。
+- 音频 key 固定为 `{OSS_AUDIO_PREFIX}/{course_id}/{ind}.mp3`，封面 key 为
+  `{OSS_COVER_PREFIX}/{course_id}/cover.png`。课件 id 是 32 位随机 hex、全局唯一，
+  因此删除课件时按前缀清理不会误删别的课件，也不在 key 里暴露手机号；
+- Bucket 为公共读：上传后直接拼公网 URL，浏览器无需签名即可播放/展示；
+- 上传失败统一由生成层重试：音频由 attach_audio_urls 内部重试，封面由
+  build_course_cover 对「截图 + 上传」整体重试 2 次（共 3 次）；仍失败不阻断课件生成；
+- OSS 未配置（本地开发）时安全降级：音频回退 base64，封面回退首页占位图。
 
 对外可用函数：
     oss_enabled()             OSS 是否已配置齐全
     attach_audio_urls()       逐项上传音频并写入 audio_url / audio_key
+    upload_cover_bytes()      上传首屏 PNG，返回 (公网 URL, 对象 key)
     delete_course_audios()    删除某课件的全部音频（DB key 精确删 + 前缀兜底）
+    delete_course_cover()     删除某课件的 OSS 封面
 """
 
 import logging
@@ -28,6 +34,7 @@ _UPLOAD_ATTEMPTS = 3
 # 重试退避基数（秒）：第 1 次失败等 0.5s，第 2 次失败等 1s
 _RETRY_DELAY_SECONDS = 0.5
 _AUDIO_CONTENT_TYPE = "audio/mpeg"
+_COVER_CONTENT_TYPE = "image/png"
 # oss2 批量删除单次上限
 _DELETE_BATCH = 1000
 
@@ -48,6 +55,16 @@ def _prefix() -> str:
 def _course_prefix(course_id: str) -> str:
     """某课件在 OSS 下的目录前缀：{prefix}/{course_id}/。"""
     return f"{_prefix()}/{str(course_id or '').strip()}/"
+
+
+def _cover_prefix() -> str:
+    """OSS 封面目录前缀，去掉首尾多余的斜杠。"""
+    return (get_settings().oss_cover_prefix or "covers").strip().strip("/")
+
+
+def cover_key(course_id: str) -> str:
+    """课件封面对象 key：{prefix}/{course_id}/cover.png。"""
+    return f"{_cover_prefix()}/{str(course_id or '').strip()}/cover.png"
 
 
 def audio_key(course_id: str, ind: int | str) -> str:
@@ -123,6 +140,26 @@ def upload_audio_file(local_path: str | Path, course_id: str, ind: int | str) ->
     return "", ""
 
 
+def upload_cover_bytes(png: bytes, course_id: str) -> tuple[str, str]:
+    """单次上传课件首屏 PNG，返回 (公网 URL, 对象 key)；失败返回 ("", "")。
+
+    重试由生成层 build_course_cover 统一处理，避免「截图重试 × 上传重试」叠加。
+    同步函数，由调用方用 asyncio.to_thread 包裹，避免阻塞事件循环。
+    """
+    if not oss_enabled() or not png or not str(course_id or "").strip():
+        return "", ""
+
+    key = cover_key(course_id)
+    try:
+        bucket = _get_bucket()
+        bucket.put_object(key, png, headers={"Content-Type": _COVER_CONTENT_TYPE})
+        logger.info("课件封面已上传 OSS：%s", key)
+        return audio_url(key), key
+    except Exception as exc:
+        logger.warning("课件封面上传 OSS 失败：%s（%s）", key, exc)
+        return "", ""
+
+
 def attach_audio_urls(course_id: str, audios: Optional[Iterable[dict]]) -> list[dict]:
     """给 audioList 逐项上传音频，写入 audio_url / audio_key。
 
@@ -156,7 +193,7 @@ def _delete_keys(keys: Iterable[str]) -> int:
         bucket = _get_bucket()
         for start in range(0, len(unique), _DELETE_BATCH):
             bucket.batch_delete_objects(unique[start:start + _DELETE_BATCH])
-        logger.info("已删除 OSS 音频 %s 个", len(unique))
+        logger.info("已删除 OSS 对象 %s 个", len(unique))
         return len(unique)
     except Exception as exc:
         logger.warning("OSS 音频删除失败（%s 个）：%s", len(unique), exc)
@@ -198,11 +235,36 @@ def delete_course_audios(
     return deleted
 
 
+def _delete_cover_prefix(course_id: str) -> list[str]:
+    """列举封面前缀下的对象 key，异常只记日志。"""
+    prefix = f"{_cover_prefix()}/{str(course_id or '').strip()}/"
+    try:
+        import oss2
+
+        bucket = _get_bucket()
+        return [obj.key for obj in oss2.ObjectIterator(bucket, prefix=prefix)]
+    except Exception as exc:
+        logger.warning("按前缀查询 OSS 封面失败：%s（%s）", prefix, exc)
+        return []
+
+
+def delete_course_cover(course_id: str, stored_key: str = "") -> int:
+    """删除某课件的 OSS 封面，DB key 与前缀列举去重后一次批量删除。"""
+    if not oss_enabled() or not str(course_id or "").strip():
+        return 0
+    keys = [stored_key] if stored_key else []
+    keys.extend(_delete_cover_prefix(course_id))
+    return _delete_keys(dict.fromkeys(str(key) for key in keys if str(key or "").strip()))
+
+
 __all__ = [
     "oss_enabled",
     "audio_key",
     "audio_url",
+    "cover_key",
     "upload_audio_file",
+    "upload_cover_bytes",
     "attach_audio_urls",
     "delete_course_audios",
+    "delete_course_cover",
 ]

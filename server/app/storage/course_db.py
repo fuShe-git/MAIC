@@ -33,6 +33,14 @@ def _loads(text: str, default):
         return default
 
 
+def _row_text(row: Row, key: str) -> str:
+    """兼容旧表结构：缺失列按空串处理，避免读接口因迁移未完成而报错。"""
+    try:
+        return str(row[key] or "")
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
 def _row_to_course(row: Row) -> dict:
     """数据库行 → 对外字典，附带反序列化后的快照字段。"""
     return {
@@ -44,6 +52,8 @@ def _row_to_course(row: Row) -> dict:
         "htmlPath": row["html_path"],
         # 浏览器可直接访问的同源地址；htmlPath 仍保留绝对路径供后端文件 IO
         "htmlUrl": artifact_url(row["html_path"], "html"),
+        "coverUrl": _row_text(row, "cover_url"),
+        "coverKey": _row_text(row, "cover_key"),
         "catalogList": _loads(row["catalog_json"], []),
         "pageList": _loads(row["page_json"], []),
         "audioList": _loads(row["audio_json"], []),
@@ -63,6 +73,8 @@ def save_course(
     page_list: Optional[list] = None,
     audio_list: Optional[list] = None,
     quiz_list: Optional[list] = None,
+    cover_url: str = "",
+    cover_key: str = "",
 ) -> bool:
     """写入/更新一条课件记录（含产物快照列），主键冲突时整体覆盖。"""
     try:
@@ -71,13 +83,15 @@ def save_course(
                 """
                 INSERT INTO courses
                     (phone, id, topic, created_at, status, page_count, html_path,
-                     catalog_json, page_json, audio_json, quiz_json)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     cover_url, cover_key, catalog_json, page_json, audio_json, quiz_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     topic=VALUES(topic),
                     status=VALUES(status),
                     page_count=VALUES(page_count),
                     html_path=VALUES(html_path),
+                    cover_url=COALESCE(NULLIF(VALUES(cover_url), ''), cover_url),
+                    cover_key=COALESCE(NULLIF(VALUES(cover_key), ''), cover_key),
                     catalog_json=VALUES(catalog_json),
                     page_json=VALUES(page_json),
                     audio_json=VALUES(audio_json),
@@ -91,6 +105,8 @@ def save_course(
                     status,
                     page_count,
                     html_path,
+                    cover_url,
+                    cover_key,
                     _dumps(catalog_list),
                     _dumps(page_list),
                     _dumps(audio_list),
@@ -204,6 +220,27 @@ def get_remarks(phone: str) -> dict:
         return {}
 
 
+def get_covers(phone: str) -> dict:
+    """当前用户的封面地址（课件 id → {coverUrl, coverKey}），供列表接口一次性合并。"""
+    try:
+        with open_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, cover_url, cover_key FROM courses WHERE phone = %s",
+                (phone,),
+            ).fetchall()
+        return {
+            str(row["id"]): {
+                "coverUrl": str(row["cover_url"] or ""),
+                "coverKey": str(row["cover_key"] or ""),
+            }
+            for row in rows
+            if str(row["cover_url"] or "")
+        }
+    except Exception:
+        logger.warning("课件封面读取失败", exc_info=True)
+        return {}
+
+
 def update_status(phone: str, course_id: str, status: str) -> bool:
     """更新当前用户课件状态（done / partial）。"""
     try:
@@ -226,5 +263,6 @@ __all__ = [
     "delete_course",
     "set_remark",
     "get_remarks",
+    "get_covers",
     "update_status",
 ]

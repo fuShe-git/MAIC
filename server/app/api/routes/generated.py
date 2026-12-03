@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from app.core.paths import user_audio_dir, user_videos_dir
 from app.core.security import get_asset_phone, get_current_phone
 from app.storage import course_db, folder_db, task_db
-from app.tools.audioOss import delete_course_audios
+from app.tools.audioOss import delete_course_audios, delete_course_cover
 from app.tools.pptExport import export_pptx
 
 logger = logging.getLogger(__name__)
@@ -135,8 +135,9 @@ def _scan_files(phone: str) -> dict:
     try:
         videos_dir = user_videos_dir(phone)
         videos_dir.mkdir(parents=True, exist_ok=True)
-        # 备注名一次读全：列表按文件扫描，备注单独存表
+        # 备注名与封面地址一次读全：列表按文件扫描，这两类信息单独存表
         remarks = course_db.get_remarks(phone)
+        covers = course_db.get_covers(phone)
         items = []
         for path in videos_dir.glob("*.html"):
             if not path.is_file() or not _FILE_NAME_RE.match(path.name):
@@ -147,6 +148,7 @@ def _scan_files(phone: str) -> dict:
                 "fileName": path.name,
                 "topic": _read_topic(path),
                 "remark": remarks.get(path.stem, ""),
+                "coverUrl": covers.get(path.stem, {}).get("coverUrl", ""),
                 "createdAt": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
                 "size": int(stat.st_size),
                 "kind": "course",
@@ -353,6 +355,14 @@ async def delete_generated_file(file_name: str, phone: str = Depends(get_current
         )
     except Exception:
         logger.warning("课件音频清理失败：%s", html_path.stem, exc_info=True)
+
+    # 清理 OSS 封面：DB key 精确删 + 按课件前缀兜底；失败只记日志，不阻断删除
+    try:
+        await asyncio.to_thread(
+            delete_course_cover, html_path.stem, str((record or {}).get("coverKey") or "")
+        )
+    except Exception:
+        logger.warning("课件封面清理失败：%s", html_path.stem, exc_info=True)
 
     # 资产库记录删除失败只记日志：文件已经没了，前端列表会正常刷新
     await asyncio.to_thread(course_db.delete_course, phone, html_path.stem)

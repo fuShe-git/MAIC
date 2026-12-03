@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     # 联网搜索密钥（讨论在课件不足时使用）
     tavily_api_key: str = ""
 
-    # ---------- 阿里云 OSS（课件旁白音频） ----------
+    # ---------- 阿里云 OSS（课件旁白音频与封面） ----------
     # Bucket 为公共读：上传后直接以公网 URL 播放，无需签名 URL；
     # 四项（key id / secret / bucket / endpoint）齐全才启用，缺省时回退旧的 base64 内嵌。
     oss_access_key_id: str = ""
@@ -93,6 +93,8 @@ class Settings(BaseSettings):
     oss_public_base_url: str = ""
     # OSS 内音频目录前缀
     oss_audio_prefix: str = "audio"
+    # OSS 内课件封面目录前缀
+    oss_cover_prefix: str = "covers"
 
     @property
     def oss_enabled(self) -> bool:

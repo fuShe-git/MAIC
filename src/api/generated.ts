@@ -11,6 +11,8 @@ export interface GeneratedCourse {
   topic: string
   /** 用户自定义备注名；空串表示未改名，展示时回退 topic */
   remark?: string
+  /** 生成时上传 OSS 的首屏封面；空串表示旧课件，无封面占位 */
+  coverUrl?: string
   /** 文件修改时间 / 任务创建时间（ISO 字符串） */
   createdAt: string
   /** 文件字节数；进行中任务为 0 */
@@ -55,11 +57,6 @@ export function deleteGeneratedFile(fileName: string): Promise<{ deleted: boolea
 /** 课件 HTML 的同源访问地址；同源才能让播放器读取 iframe 内部文档 */
 export function generatedHtmlUrl(fileName: string): string {
   return `${API_BASE}/generated/files/${encodeURIComponent(fileName)}/html`
-}
-
-/** 课件首屏封面图地址：后端首次访问时渲染并缓存，前端直接当 <img> 用 */
-export function generatedCoverUrl(fileName: string): string {
-  return `${API_BASE}/generated/files/${encodeURIComponent(fileName)}/cover`
 }
 
 /** 导出课件为图片版 PPTX：后端逐页渲染后返回文件 Blob */
