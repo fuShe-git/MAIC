@@ -55,17 +55,28 @@ def artifact_url(path: str | Path, kind: str = "html") -> str:
     """把产物绝对路径转成浏览器可访问的同源 URL。
 
     - 空值返回空串，保持原有「未生成」语义；
-    - 已经是 URL / 站内绝对路径的值原样透传（兼容历史数据与自定义前缀）；
-    - 本地路径只取文件名，拼到 /generated/files/{name}/html|media。
+    - 完整 URL / data / blob、本站 API 地址与 Vite 的 /@fs 地址原样透传；
+    - 其余一律按「服务器本地文件路径」处理：只取文件名拼到
+      /generated/files/{name}/html|media。注意 POSIX 绝对路径（如
+      /app/outputs/videos/xxx.html）同样以 / 开头，不能当成站内 URL 透传，
+      否则浏览器会去请求域名下的 /app/...，线上网关没有该路由。
+    - 历史数据里的 /generated/files/{name}/{segment} 也按文件名重新拼当前前缀。
       HTML 与 mp4/mp3 都走后端接口，开发（Vite 代理 /api）与生产（Nginx 反代 /api）均可用。
     """
     text = str(path or "").strip()
     if not text:
         return ""
-    if text.startswith(("http://", "https://", "data:", "blob:", "/")):
+    if text.startswith(("http://", "https://", "data:", "blob:")):
         return text
-    name = text.replace("\\", "/").rsplit("/", 1)[-1]
+    prefix = api_prefix()
+    if text.startswith("/@fs/") or (prefix and text.startswith(f"{prefix}/")):
+        return text
+    # POSIX / Windows / 历史无前缀路径统一取文件名；/generated/files/... 取倒数第二段
+    parts = text.replace("\\", "/").split("/")
+    name = parts[-1]
+    if len(parts) >= 2 and parts[-1] in ("html", "media"):
+        name = parts[-2]
     if not name or "/" in name:
         return ""
     segment = "html" if kind == "html" else "media"
-    return f"{api_prefix()}/generated/files/{quote(name, safe='')}/{segment}"
+    return f"{prefix}/generated/files/{quote(name, safe='')}/{segment}"

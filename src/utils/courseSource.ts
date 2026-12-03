@@ -1,3 +1,4 @@
+import { API_BASE } from '../api/http'
 import type { PageItem } from '../api/chat'
 
 /**
@@ -34,14 +35,19 @@ function artifactUrlFromLocalPath(path: string): string {
 /**
  * 把后端返回的路径转成浏览器可访问的 URL。
  *
- * 后端现在直接返回 `/api/generated/files/...` 同源地址，开发（Vite 代理）
- * 和生产（Nginx 反代）都能用；这里只为历史数据中的本地绝对路径做兜底。
+ * 后端直接返回 `/api/generated/files/...` 同源地址，开发（Vite 代理）
+ * 和生产（Nginx 反代）都能用；本地磁盘路径（Windows 盘符或 POSIX 绝对路径）
+ * 统一定位到文件名后转成同源接口地址，避免浏览器请求域名下的 /app/... 等磁盘路径。
  */
 export function toFileUrl(path: string): string {
   const trimmed = path.trim()
   if (!trimmed) return ''
-  // 已经是 http(s)、data、/@fs、绝对 URL 或站内绝对路径时原样返回
-  if (/^(https?:|data:|blob:|\/@fs\/|\/)/i.test(trimmed)) return trimmed
+  // 完整 URL 与 /@fs 开发期地址原样返回
+  if (/^(https?:|data:|blob:|\/@fs\/)/i.test(trimmed)) return trimmed
+  // 同源接口地址：确认是 API 前缀下的路径才透传，磁盘绝对路径不能原样交给浏览器
+  if (trimmed.startsWith(`${API_BASE}/`)) return trimmed
+  // 历史数据的无前缀接口路径：补上 API 前缀，避免加载失败
+  if (trimmed.startsWith('/generated/files/')) return `${API_BASE}${trimmed}`
   // Windows 的 file:// 协议（浏览器从 http 页面加载会被拦，这里仅剥掉前缀继续转换）
   const withoutScheme = trimmed.replace(/^file:\/\//i, '')
 
