@@ -3,10 +3,10 @@
 常规课件组装完成后会把第一页 HTML 截图上传 OSS，并把公网地址写入资产库，
 历史列表直接渲染该地址，不再按需调用封面截图接口。
 
-- 常规：页面 + 音频组装成自包含课件 HTML，课件末尾附加课后练习，落盘并写资产库；
-  练习默认隐藏，讲解播完后弹出「是否进入课后练习」确认，确认后才显示交互表单；
-- quiz_only 意图（新增能力 3）：把测验模块追加到历史课件 HTML 并更新同一条 DB 记录；
-  无历史课件则生成独立测验页（单模块无音频）新建记录，此时练习直接展示；
+- 常规：页面 + 音频组装成自包含课件 HTML，课后练习作为最后一页课件之后的独立一页，
+  讲解播完自动进入，答题表单直接展示，落盘并写资产库；
+- quiz_only 意图（新增能力 3）：把测验页追加到历史课件 HTML 并更新同一条 DB 记录；
+  无历史课件则生成独立测验页（无音频）新建记录，此时练习直接展示；
 - 落库走 asyncio.to_thread（MySQL 访问是同步 IO），异常只记日志不阻断生成；
 - MP4 导出注释块原样保留（暂不导出视频）。
 """
@@ -26,7 +26,11 @@ from app.agent.sessions import get_snapshot, save_snapshot, update_snapshot
 from app.core.paths import user_videos_dir
 from app.storage import course_db
 from app.tools.audioOss import attach_audio_urls, oss_enabled, upload_cover_bytes
-from app.tools.courseAssemble import build_course_html, cleanup_audio_outputs
+from app.tools.courseAssemble import (
+    build_course_html,
+    build_quiz_page_frame,
+    cleanup_audio_outputs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,27 +41,58 @@ _COVER_ATTEMPTS = 3
 _COVER_RETRY_DELAY = 0.5
 _SCRIPT_RE = re.compile(r"<script\b[\s\S]*?</script>", re.IGNORECASE)
 
+# 旧版弹出式练习片段标记：仅用于清理历史课件，避免和新练习页重复
 _QUIZ_START = "<!-- QUIZ_SECTION_START -->"
 _QUIZ_END = "<!-- QUIZ_SECTION_END -->"
+_QUIZ_PAGE_START = "<!-- QUIZ_PAGE_START -->"
+_QUIZ_PAGE_END = "<!-- QUIZ_PAGE_END -->"
 
 _QUIZ_STYLE = """
 <style>
-.quiz-prompt{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:50;display:none;align-items:center;gap:18px;background:rgba(36,36,36,.96);color:#fff;padding:16px 24px;border-radius:999px;box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:16px;white-space:nowrap}
-.quiz-prompt button{background:#EC6520;color:#fff;border:0;border-radius:999px;padding:10px 26px;font-size:15px;cursor:pointer}
-.quiz-block{flex-shrink:0;font-family:'PingFang SC','Microsoft YaHei',system-ui,sans-serif}
-.quiz-item{margin-bottom:22px;color:#4A4A4A;font-size:16px;line-height:1.7}
-.quiz-q{font-size:17px;font-weight:600;color:#333}
-.quiz-tag{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:6px;background:#FFE2C4;color:#B45309;font-size:12px;font-weight:500}
-.quiz-options{display:flex;flex-direction:column;gap:8px;margin-top:10px}
-.quiz-opt{display:flex;align-items:center;gap:10px;padding:9px 14px;border:1px solid #EBD9BC;border-radius:8px;background:#fff;cursor:pointer}
-.quiz-opt:hover{border-color:#EC6520}
-.quiz-opt input{width:16px;height:16px;accent-color:#EC6520;cursor:pointer}
-.quiz-feedback{display:none;margin-top:10px;padding:8px 12px;border-radius:6px;background:#FFF3E0;font-size:14px}
-.quiz-ok{color:#2E8B57}.quiz-no{color:#C0392B}
-.quiz-submit-wrap{text-align:center;margin-top:28px}
-#quizSubmit{background:#EC6520;color:#fff;border:0;border-radius:999px;padding:13px 46px;font-size:17px;cursor:pointer;box-shadow:0 6px 18px rgba(236,101,32,.3)}
-.quiz-result{display:none;margin-top:22px;text-align:center;font-size:20px;color:#E4620B}
-.quiz-result strong{font-size:26px}
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #FFF9EA; font-family: 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif; }
+  .quiz-block { width: 100%; height: 100%; overflow-y: auto; padding: 28px 36px; }
+  .quiz-heading { color: #E4620B; font-size: 24px; margin: 0 0 20px; }
+  .quiz-item { margin-bottom: 22px; color: #4A4A4A; font-size: 16px; line-height: 1.7; }
+  .quiz-q { font-size: 17px; font-weight: 600; color: #333; }
+  .quiz-tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 6px; background: #FFE2C4; color: #B45309; font-size: 12px; font-weight: 500; }
+  .quiz-options { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .quiz-opt { display: flex; align-items: center; gap: 10px; padding: 9px 14px; border: 1px solid #EBD9BC; border-radius: 8px; background: #fff; cursor: pointer; }
+  .quiz-opt:hover { border-color: #EC6520; }
+  .quiz-opt input { width: 16px; height: 16px; accent-color: #EC6520; cursor: pointer; }
+  .quiz-feedback { display: none; margin-top: 10px; padding: 8px 12px; border-radius: 6px; background: #FFF3E0; font-size: 14px; }
+  .quiz-ok { color: #2E8B57; } .quiz-no { color: #C0392B; }
+  .quiz-submit-wrap { text-align: center; margin-top: 28px; }
+  #quizSubmit { background: #EC6520; color: #fff; border: 0; border-radius: 999px; padding: 13px 46px; font-size: 17px; cursor: pointer; box-shadow: 0 6px 18px rgba(236,101,32,.3); }
+  .quiz-result { display: none; margin-top: 22px; text-align: center; font-size: 20px; color: #E4620B; }
+  .quiz-result strong { font-size: 26px; }
+  .quiz-cover { position: relative; width: 100%; height: 100%; overflow: hidden; display: flex;
+    align-items: center; justify-content: center; color: #fff;
+    background: radial-gradient(circle at 75% 22%, #252d52 0, #171d34 46%, #111627 100%); }
+  .quiz-cover-page { position: absolute; top: 12px; right: 26px; font-size: 62px; font-weight: 800;
+    line-height: 1; color: rgba(255, 255, 255, .06); letter-spacing: 2px; }
+  .quiz-cover-ring { position: absolute; border-radius: 50%; pointer-events: none; }
+  .quiz-cover-ring.is-top { width: 320px; height: 320px; top: -92px; right: -44px;
+    border: 26px solid rgba(129, 105, 255, .10); border-left-color: transparent; border-bottom-color: transparent; }
+  .quiz-cover-ring.is-bottom { width: 260px; height: 260px; bottom: -130px; left: -76px;
+    border: 34px solid rgba(129, 105, 255, .07); }
+  .quiz-cover-content { position: relative; z-index: 1; text-align: center; }
+  .quiz-cover-icon { width: 84px; height: 84px; margin: 0 auto 22px; border-radius: 22px;
+    background: linear-gradient(145deg, #7c5cff, #5b3fd6); display: flex; align-items: center;
+    justify-content: center; box-shadow: 0 16px 40px rgba(108, 78, 255, .35); }
+  .quiz-cover-icon svg { width: 40px; height: 40px; }
+  .quiz-cover-title { font-size: 30px; font-weight: 700; margin: 0 0 10px; letter-spacing: 1px; }
+  .quiz-cover-subtitle { font-size: 15px; color: #a9aec9; margin: 0 0 26px; }
+  .quiz-cover-meta { display: flex; gap: 14px; justify-content: center; margin-bottom: 34px; }
+  .quiz-chip { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px;
+    border-radius: 999px; background: rgba(124, 92, 255, .18); border: 1px solid rgba(124, 92, 255, .35);
+    font-size: 14px; color: #e6e2ff; }
+  .quiz-chip svg { width: 16px; height: 16px; }
+  .quiz-start { border: 0; border-radius: 999px; padding: 15px 42px; font-size: 17px;
+    font-weight: 600; color: #fff; cursor: pointer; background: linear-gradient(90deg, #8b5cf6, #6d4aff);
+    box-shadow: 0 12px 30px rgba(109, 74, 255, .45); }
+  .quiz-start:hover { filter: brightness(1.08); }
 </style>
 """
 
@@ -69,28 +104,23 @@ _QUIZ_SCRIPT = r"""
   var ui = __QUIZ_UI__;
   var total = answers.length;
   var form = document.getElementById('quizForm');
-  var prompt = document.getElementById('quizPrompt');
   var block = document.getElementById('quizBlock');
-  var enterBtn = document.getElementById('quizEnter');
+  var cover = document.getElementById('quizCover');
+  var startBtn = document.getElementById('quizStart');
   var submitBtn = document.getElementById('quizSubmit');
   var result = document.getElementById('quizResult');
-  var lecture = document.querySelector('.stage');
-  var controls = document.querySelector('.controls');
 
-  function enterQuiz() {
-    if (prompt) prompt.style.display = 'none';
-    if (lecture) lecture.style.display = 'none';
-    if (controls) controls.style.display = 'none';
+  // 封面 → 题目：点「开始答题」才展示题目
+  function startQuiz() {
+    if (cover) cover.style.display = 'none';
     if (block) { block.style.display = 'block'; window.scrollTo(0, 0); }
-    document.body.classList.add('quiz-mode');
   }
+  if (startBtn) startBtn.addEventListener('click', startQuiz);
 
-  // 重新观看：恢复课件区、清空答题状态，播放脚本收到同一事件后回到第一页
-  document.addEventListener('course:rewatch', function () {
+  // 重新观看：回到封面并清空答题状态；播放脚本收到同一事件后回到第一页
+  function resetQuiz() {
+    if (cover) cover.style.display = 'flex';
     if (block) block.style.display = 'none';
-    if (prompt) prompt.style.display = 'none';
-    if (lecture) lecture.style.display = 'block';
-    document.body.classList.remove('quiz-mode');
     if (form) form.reset();
     if (submitBtn) submitBtn.style.display = 'none';
     if (result) { result.style.display = 'none'; result.innerHTML = ''; }
@@ -102,12 +132,24 @@ _QUIZ_SCRIPT = r"""
         for (var k = 0; k < items.length; k++) items[k].disabled = false;
       }
     }
-  });
-
-  if (enterBtn) enterBtn.addEventListener('click', enterQuiz);
-  if (prompt) {
-    document.addEventListener('course:finished', function () { prompt.style.display = 'flex'; });
   }
+  // 事件由父课件文档派发，iframe 内需跨文档监听；拿不到父文档时退化为监听自身
+  try { window.parent.document.addEventListener('course:rewatch', resetQuiz); } catch (e) {}
+  document.addEventListener('course:rewatch', resetQuiz);
+
+  // 兼容老课件播放器：新播放器自己会标记 quiz-mode，只有老课件才需要这里轮询同步
+  try {
+    if (window.parent.__courseQuizPage) throw new Error('quiz-mode handled by player');
+    var parentDoc = window.parent.document;
+    var selfFrame = parentDoc.querySelector('.page[data-quiz-page="1"]');
+    if (selfFrame && parentDoc.body && parentDoc.defaultView) {
+      var syncQuizMode = function () {
+        parentDoc.body.classList.toggle('quiz-mode', selfFrame.classList.contains('active'));
+      };
+      syncQuizMode();
+      parentDoc.defaultView.setInterval(syncQuizMode, 300);
+    }
+  } catch (e) {}
 
   function checkComplete() {
     if (!submitBtn || !form) return;
@@ -123,6 +165,7 @@ _QUIZ_SCRIPT = r"""
     e.preventDefault();
     if (!total) return;
     var score = 0;
+    var perScore = 100 / total;
     for (var i = 0; i < total; i++) {
       var picked = [];
       var checked = form.querySelectorAll('input[name="q' + i + '"]:checked');
@@ -131,7 +174,7 @@ _QUIZ_SCRIPT = r"""
       var correct = (answers[i] || []).slice().sort(function (a, b) { return a - b; });
       var ok = picked.length === correct.length &&
         picked.every(function (v, k) { return v === correct[k]; });
-      if (ok) score++;
+      if (ok) score += perScore;
       var fb = document.getElementById('fb' + i);
       if (fb) {
         var letters = correct.map(function (v) { return String.fromCharCode(65 + v); }).join(ui.letterJoiner);
@@ -147,21 +190,19 @@ _QUIZ_SCRIPT = r"""
     if (submitBtn) submitBtn.style.display = 'none';
     if (result) {
       result.style.display = 'block';
-      result.innerHTML = ui.score + '<strong>' + score + ' / ' + total + '</strong>';
+      result.innerHTML = ui.score + '<strong>' + Math.round(score) + '</strong>' + ui.scoreUnit;
     }
   });
-
-  if (__STANDALONE__) enterQuiz();
 })();
 </script>
 """
 
 
-def _quiz_section(quiz_list: list[dict], standalone: bool = False) -> str:
-    """生成课后练习片段：确认提示 + 单选/多选表单 + 计分脚本。
+def build_quiz_page_html(quiz_list: list[dict], page_no: int = 0) -> str:
+    """生成自包含的课后练习页文档：封面 + 题目，作为课件最后一页。
 
-    standalone=True 时无讲解环节（独立测验页），练习直接展示并跳过确认提示。
-    答案以 JSON 内嵌供前端计分，页面初始不展示答案。
+    页面初始只展示封面，点「开始答题」后才显示题目；
+    答案以 JSON 内嵌供页内脚本计分，页面初始不展示答案。
     """
     if not quiz_list:
         return ""
@@ -221,6 +262,7 @@ def _quiz_section(quiz_list: list[dict], standalone: bool = False) -> str:
         "correctAnswer": localized("　正确答案：", " Correct answer: "),
         "analysis": localized("　解析：", " Explanation: "),
         "score": localized("得分：", "Score: "),
+        "scoreUnit": localized(" 分", " pts"),
         "letterJoiner": localized("、", ", "),
     }
     ui_json = json.dumps(quiz_ui, ensure_ascii=False).replace("</", "<\\/")
@@ -228,71 +270,96 @@ def _quiz_section(quiz_list: list[dict], standalone: bool = False) -> str:
         _QUIZ_SCRIPT.replace("__ANSWERS__", answers_json)
         .replace("__ANALYSES__", analyses_json)
         .replace("__QUIZ_UI__", ui_json)
-        .replace("__STANDALONE__", "true" if standalone else "false")
     )
-
-    prompt = "" if standalone else (
-        '<div class="quiz-prompt" id="quizPrompt"><span>' +
-        localized("讲解已完成，是否进入课后练习？", "Lecture finished. Ready for the practice quiz?") +
-        '</span><button type="button" id="quizEnter">' +
-        localized("确认进入", "Continue") + '</button></div>'
+    title = localized("课后练习", "Practice quiz")
+    pie_icon = (
+        '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+        '<circle cx="12" cy="12" r="8.5" stroke="#fff" stroke-width="1.8"/>'
+        '<path d="M12 3.5V12h8.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>'
+        '<path d="M12 12l6 6" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>'
     )
-    block_display = "block" if standalone else "none"
-    block = (
-        '<section class="quiz-block" id="quizBlock" style="display:' + block_display +
-        ';max-width:1040px;margin:24px auto;background:#FFF9EA;border-radius:12px;padding:28px 36px;">'
-        '<h2 style="color:#E4620B;font-size:24px;margin-bottom:20px;">' +
-        localized("课后练习", "Practice quiz") + '</h2>'
+    list_icon = (
+        '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+        '<path d="M8 6h12M8 12h12M8 18h12" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round"/>'
+        '<circle cx="4" cy="6" r="1" fill="#c4b5fd"/><circle cx="4" cy="12" r="1" fill="#c4b5fd"/>'
+        '<circle cx="4" cy="18" r="1" fill="#c4b5fd"/></svg>'
+    )
+    score_icon = (
+        '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+        '<path d="M4 17a8 8 0 1 1 16 0" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round"/>'
+        '<path d="M12 17l4-5" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round"/></svg>'
+    )
+    cover = (
+        '<section class="quiz-cover" id="quizCover">'
+        '<div class="quiz-cover-ring is-top"></div><div class="quiz-cover-ring is-bottom"></div>'
+        + ('<span class="quiz-cover-page">{:02d}</span>'.format(page_no) if page_no else '')
+        + '<div class="quiz-cover-content">'
+        '<div class="quiz-cover-icon">' + pie_icon + '</div>'
+        '<h1 class="quiz-cover-title">' + localized("随堂测验", "Practice quiz") + '</h1>'
+        '<p class="quiz-cover-subtitle">' +
+        localized("检测你的学习成果", "Check what you have learned") + '</p>'
+        '<div class="quiz-cover-meta">'
+        '<span class="quiz-chip">' + list_icon + str(len(entries)) +
+        localized(" 道题", " questions") + '</span>'
+        '<span class="quiz-chip">' + score_icon +
+        localized("共 100 分", "100 pts total") + '</span>'
+        '</div>'
+        '<button type="button" class="quiz-start" id="quizStart">' +
+        localized("开始答题", "Start quiz") + ' ›</button>'
+        '</div></section>'
+    )
+    return (
+        '<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="UTF-8">'
+        '<title>' + title + '</title>' + _QUIZ_STYLE + '</head><body>' + cover +
+        '<section class="quiz-block" id="quizBlock" style="display:none">'
+        '<h2 class="quiz-heading">' + title + '</h2>'
         '<form id="quizForm" novalidate>' + "".join(items) +
         '<div class="quiz-submit-wrap"><button type="submit" id="quizSubmit" style="display:none;">' +
         localized("提交", "Submit") + '</button></div>'
-        '<div class="quiz-result" id="quizResult"></div></form></section>'
+        '<div class="quiz-result" id="quizResult"></div></form></section>' +
+        script + '</body></html>'
     )
-    return _QUIZ_START + prompt + block + _QUIZ_STYLE + script + _QUIZ_END
 
 
-def _append_quiz_section(course_html: str, quiz_html: str) -> str:
-    """把练习片段插到课件 HTML 的 </body> 前；重复追加时整体替换旧片段。"""
-    if not quiz_html:
-        return course_html
+def _strip_legacy_quiz_section(course_html: str) -> str:
+    """移除旧版弹出式练习片段，避免与新的练习页重复。"""
     start = course_html.find(_QUIZ_START)
     end = course_html.find(_QUIZ_END)
     if start != -1 and end > start:
-        return course_html[:start] + quiz_html + course_html[end + len(_QUIZ_END):]
-    lower = course_html.lower()
-    at = lower.rfind("</body>")
-    if at == -1:
-        return course_html + "\n" + quiz_html
-    return course_html[:at] + quiz_html + "\n" + course_html[at:]
+        return course_html[:start] + course_html[end + len(_QUIZ_END):]
+    return course_html
+
+
+def attach_quiz_page(course_html: str, quiz_page_html: str) -> str:
+    """把练习页插入课件舞台末尾；重复追加时替换旧练习页。"""
+    if not quiz_page_html or not quiz_page_html.strip():
+        return course_html
+    course_html = _strip_legacy_quiz_section(course_html)
+    frame = build_quiz_page_frame(quiz_page_html)
+    start = course_html.find(_QUIZ_PAGE_START)
+    end = course_html.find(_QUIZ_PAGE_END)
+    if start != -1 and end > start:
+        return course_html[:start + len(_QUIZ_PAGE_START)] + "\n" + frame + "\n" + course_html[end:]
+    # 老课件没有练习页插槽：插进舞台内部，排在所有内容页之后
+    marker = '<div class="stage">'
+    open_at = course_html.find(marker)
+    if open_at == -1:
+        return course_html
+    close_at = course_html.find('</div>', open_at + len(marker))
+    if close_at == -1:
+        return course_html
+    return course_html[:close_at] + frame + "\n" + course_html[close_at:]
 
 
 def _build_quiz_only_page(topic: str, quiz_list: list[dict], theme: Optional[dict] = None) -> str:
-    """无历史课件时的独立测验页：单模块走既有组装函数（无音频），复用同一套播放器。"""
-    from app.agent.nodes import _fallback_page
-
+    """无历史课件时的独立测验页：只有一份练习页，复用同一套播放器外壳。"""
     quiz_title = localized("课后测验", "Practice quiz")
-    default_topic = quiz_title
-    pages = [
-        {
-            "ind": 1,
-            "context": f"{topic}：{quiz_title}",
-            "htmlpage": "",
-        }
-    ]
-    # build_course_html 需要页面 HTML；测验内容以附加片段承载，底页给一句引导
-    module = {
-        "ind": 1,
-        "title": [quiz_title],
-        "context": [
-            localized(
-                "下面是本课的练习题，做完再对答案，看看掌握得怎么样。",
-                "Review the practice questions below, then check your answers and see how you did.",
-            )
-        ],
-    }
-    pages[0]["htmlpage"] = _fallback_page(topic or default_topic, module, theme)
-    course_html = build_course_html(topic or default_topic, pages, [])
-    return _append_quiz_section(course_html, _quiz_section(quiz_list, standalone=True))
+    return build_course_html(
+        topic or quiz_title,
+        [],
+        [],
+        quiz_html=build_quiz_page_html(quiz_list, page_no=1),
+    )
 
 
 async def assemble_agent(state: dict) -> dict:
@@ -333,9 +400,13 @@ async def assemble_agent(state: dict) -> dict:
     # 0. 旁白音频上传 OSS，HTML 里只写直链（OSS 未配置时内部跳过，组装层回退 base64）
     audios = await asyncio.to_thread(attach_audio_urls, uid, audios)
 
-    # 1. 组装课件 HTML（每页 OSS 音频直链 + 固定播放 JS），课件末尾附加课后练习
-    course_html = build_course_html(topic, pages, audios)
-    course_html = _append_quiz_section(course_html, _quiz_section(quiz_list))
+    # 1. 组装课件 HTML（每页 OSS 音频直链 + 固定播放 JS），课后练习作为最后一页
+    course_html = build_course_html(
+        topic,
+        pages,
+        audios,
+        quiz_html=build_quiz_page_html(quiz_list, page_no=len(pages) + 1),
+    )
     course_path = video_dir / f"{uid}.html"
     course_path.write_text(course_html, encoding="utf-8")
     cleanup_audio_outputs(phone)
@@ -415,18 +486,20 @@ async def _assemble_quiz_only(
     session_id: str,
     theme: Optional[dict] = None,
 ) -> dict:
-    """quiz_only 产物（R6）：追加历史课件或生成独立测验页。"""
+    """quiz_only 产物（R6）：追加练习页到历史课件或生成独立测验页。"""
     snapshot = get_snapshot(phone, session_id)
-    quiz_html = _quiz_section(quiz_list)
+    quiz_page_html = build_quiz_page_html(
+        quiz_list, page_no=len(snapshot.get("pageList") or []) + 1 if snapshot else 1
+    )
     video_dir = user_videos_dir(phone)
     video_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 有历史课件：测验片段追加进原 HTML 文件，更新同一条 DB 记录
+    # 1. 有历史课件：练习页追加到原 HTML 文件的最后一页之后，更新同一条 DB 记录
     if snapshot and snapshot.get("courseId") and snapshot.get("courseHtml"):
         course_path = Path(str(snapshot["courseHtml"]))
         try:
             original = course_path.read_text(encoding="utf-8")
-            course_path.write_text(_append_quiz_section(original, quiz_html), encoding="utf-8")
+            course_path.write_text(attach_quiz_page(original, quiz_page_html), encoding="utf-8")
             merged_quiz = list(snapshot.get("quizList") or []) + list(quiz_list)
             await _save_course_record(
                 phone,
