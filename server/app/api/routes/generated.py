@@ -7,6 +7,8 @@
 - GET /generated/files/{file_name}/pptx 导出图片版 PPTX（逐页截图 → python-pptx，实时生成后用临时文件返回）；
 - PATCH /generated/files/{file_name} 修改课件备注名（落库，列表接口回带）；
 - DELETE /generated/files/{file_name} 删除课件（HTML + 封面缓存 + 历史 PPTX 缓存 + 资产库记录）；
+- PATCH /generated/tasks/{task_id} 修改待审核/已停止任务的备注名；
+- DELETE /generated/tasks/{task_id} 删除待审核/已停止任务记录；
 - 文件名走严格白名单（32 位 hex + .html），杜绝路径穿越；
 - 文件 IO 用 asyncio.to_thread 包裹，异常只记日志并返回安全默认值，不抛 500。
 """
@@ -166,11 +168,12 @@ def _scan_files(phone: str) -> dict:
                 if course_id:
                     done_by_course[course_id] = task
                 continue
+            task_id = str(task.get("taskId") or "")
             items.append({
-                "id": task.get("taskId") or "",
+                "id": task_id,
                 "fileName": "",
                 "topic": task.get("topic") or "新的生成任务",
-                "remark": "",
+                "remark": remarks.get(task_id, ""),
                 "createdAt": task.get("createdAt") or "",
                 "size": 0,
                 "kind": "task",
@@ -369,6 +372,69 @@ async def delete_generated_file(file_name: str, phone: str = Depends(get_current
     # 同步清掉文件夹归属，避免文件夹里残留不存在的课件
     await asyncio.to_thread(folder_db.remove_course, phone, html_path.stem)
     return {"deleted": True, "id": html_path.stem}
+
+
+def _get_stopped_task(phone: str, task_id: str) -> dict:
+    """只返回非生成中的任务；进行中任务不允许改备注或删除。"""
+    task_id = (task_id or "").strip()
+    if not task_id:
+        raise HTTPException(status_code=400, detail="缺少任务 id")
+    task = task_db.get_task(phone, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="生成任务不存在")
+    if task.get("status") in task_db.ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="生成中的任务不能修改")
+    return task
+
+
+@router.patch("/tasks/{task_id}")
+async def update_task_remark(
+    task_id: str,
+    payload: RemarkPayload,
+    phone: str = Depends(get_current_phone),
+):
+    """修改待审核/已停止任务的备注名，复用课件备注表，首页列表直接回带。"""
+    try:
+        _get_stopped_task(phone, task_id)
+        remark = (payload.name or "").strip()[:_REMARK_MAX]
+        ok = await asyncio.to_thread(course_db.set_remark, phone, task_id, remark)
+        if not ok:
+            raise HTTPException(status_code=500, detail="备注名保存失败")
+        return {"id": task_id, "remark": remark}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("任务备注接口异常 taskId=%s：%s", task_id, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
+
+
+@router.delete("/tasks/{task_id}")
+async def delete_generated_task(
+    task_id: str,
+    phone: str = Depends(get_current_phone),
+):
+    """删除待审核/已停止任务记录，并清理对应备注与文件夹归属。"""
+    try:
+        _get_stopped_task(phone, task_id)
+        # 备注/分组只是附属数据，清理失败也要让主记录能删掉，避免用户反复点删除
+        for cleanup in (
+            lambda: course_db.set_remark(phone, task_id, ""),
+            lambda: folder_db.remove_course(phone, task_id),
+        ):
+            try:
+                await asyncio.to_thread(cleanup)
+            except Exception as exc:
+                logger.warning("任务附属数据清理失败 taskId=%s：%s", task_id, exc, exc_info=True)
+
+        deleted = await asyncio.to_thread(task_db.delete_task, phone, task_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="生成任务不存在")
+        return {"deleted": True, "id": task_id}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("任务删除接口异常 taskId=%s：%s", task_id, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
 
 
 @asset_router.get("/files/{file_name}/media")

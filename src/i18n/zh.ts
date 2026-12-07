@@ -128,6 +128,8 @@ export const zh = {
   'history.delete': '删除',
   'history.deleteTitle': '删除课堂?',
   'history.deleteDesc': '删除后课程文件将从本机移除，且不可恢复。',
+  'history.task.deleteTitle': '删除生成记录?',
+  'history.task.deleteDesc': '删除后这条生成记录将从列表移除，且不可恢复。',
   'history.deleteFailed': '删除失败，请稍后重试',
   'history.renameFailed': '改名失败，请稍后重试',
   'history.exportPpt': '导出 PPT',

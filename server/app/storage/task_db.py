@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 # 非终态：服务重启后这些任务已经失去内存中的 asyncio.Task，需要标记为失败。
 _ACTIVE_STATUSES = ("preparing", "generating")
+# 对外暴露给接口层判断「是否还在生成」；保留下划线变量兼容现有内部引用。
+ACTIVE_STATUSES = _ACTIVE_STATUSES
 # await 审核不依赖后台任务，重启后仍可继续，不算陈旧任务。
 _STALE_STATUSES = ("preparing", "generating")
 
@@ -227,6 +229,20 @@ def update_task(phone: str, task_id: str, **fields: Any) -> bool:
         return False
 
 
+def delete_task(phone: str, task_id: str) -> bool:
+    """删除当前用户的一条生成任务；不存在或异常时返回 False。"""
+    try:
+        with open_connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM generation_tasks WHERE phone = %s AND id = %s",
+                (phone, task_id),
+            )
+            return cursor.rowcount > 0
+    except Exception:
+        logger.warning("生成任务删除失败：%s", task_id, exc_info=True)
+        return False
+
+
 def recover_stale_tasks() -> int:
     """服务启动时把 preparing/generating 任务标为失败，避免首页永久 loading。"""
     try:
@@ -258,5 +274,6 @@ __all__ = [
     "list_tasks",
     "list_tasks_by_status",
     "update_task",
+    "delete_task",
     "recover_stale_tasks",
 ]

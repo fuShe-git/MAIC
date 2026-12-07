@@ -131,6 +131,8 @@ export const en: Record<MessageKey, string> = {
   'history.delete': 'Delete',
   'history.deleteTitle': 'Delete this lesson?',
   'history.deleteDesc': 'The lesson file will be removed from this device and cannot be recovered.',
+  'history.task.deleteTitle': 'Delete this generation record?',
+  'history.task.deleteDesc': 'This generation record will be removed from the list and cannot be recovered.',
   'history.deleteFailed': 'Delete failed, please try again later',
   'history.renameFailed': 'Rename failed, please try again later',
   'history.exportPpt': 'Export PPT',

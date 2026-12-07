@@ -54,6 +54,25 @@ export function deleteGeneratedFile(fileName: string): Promise<{ deleted: boolea
   )
 }
 
+/** 修改待审核/已停止生成任务的备注名（与课件备注共用一套存储） */
+export function renameGeneratedTask(
+  taskId: string,
+  name: string,
+): Promise<{ id: string; remark: string }> {
+  return fetchJson<{ id: string; remark: string }>(
+    `${API_BASE}/generated/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'PATCH', body: JSON.stringify({ name }) },
+  )
+}
+
+/** 删除待审核/已停止的生成任务记录 */
+export function deleteGeneratedTask(taskId: string): Promise<{ deleted: boolean }> {
+  return fetchJson<{ deleted: boolean }>(
+    `${API_BASE}/generated/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE' },
+  )
+}
+
 /** 课件 HTML 的同源访问地址；同源才能让播放器读取 iframe 内部文档 */
 export function generatedHtmlUrl(fileName: string): string {
   return `${API_BASE}/generated/files/${encodeURIComponent(fileName)}/html`

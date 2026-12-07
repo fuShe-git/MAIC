@@ -4,8 +4,10 @@ import { useI18n } from '../i18n/context'
 import type { Lang, MessageKey } from '../i18n/messages'
 import {
   deleteGeneratedFile,
+  deleteGeneratedTask,
   exportGeneratedPptx,
   renameGeneratedFile,
+  renameGeneratedTask,
 } from '../api/generated'
 import type { GeneratedCourse } from '../api/generated'
 import {
@@ -30,6 +32,8 @@ type Translate = (key: MessageKey, vars?: Record<string, string | number>) => st
 const REMARK_MAX = 60
 /** 文件夹名长度上限：与后端 /folders 接口的校验保持一致 */
 const FOLDER_NAME_MAX = 40
+/** 只有停下来（待审核 / 已停止 / 失败）的任务才出现卡片操作条 */
+const TASK_ACTION_STATUSES = new Set(['awaiting_review', 'cancelled', 'failed'])
 
 /** 与今天相差的天数（按自然日计算，忽略时分） */
 function dayOffset(iso: string): number {
@@ -455,7 +459,10 @@ export default function HistorySection({
 
     // 先本地乐观更新（卡片立即改字），接口失败再回滚并提示
     onRename(id, remark)
-    renameGeneratedFile(course.fileName, remark).catch((err: unknown) => {
+    const request = course.kind === 'task'
+      ? renameGeneratedTask(course.taskId || course.id, remark)
+      : renameGeneratedFile(course.fileName, remark)
+    request.catch((err: unknown) => {
       onRename(id, previous)
       setToast(err instanceof Error ? err.message : t('history.renameFailed'))
     })
@@ -474,14 +481,18 @@ export default function HistorySection({
     setDeleteTarget(course)
   }
 
-  /** 确认删除：先删后端文件，成功后再清理本地分组 / 备注 / 列表项 */
+  /** 确认删除：课件删文件，任务删记录；成功后再清理本地分组 / 列表项 */
   async function handleConfirmDelete() {
     const course = deleteTarget
     if (!course || deleting) return
     setDeleting(true)
     setDeleteError('')
     try {
-      await deleteGeneratedFile(course.fileName)
+      if (course.kind === 'task') {
+        await deleteGeneratedTask(course.taskId || course.id)
+      } else {
+        await deleteGeneratedFile(course.fileName)
+      }
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : t('history.deleteFailed'))
       setDeleting(false)
@@ -602,6 +613,134 @@ export default function HistorySection({
     if (failedCount > 0) setToast(t('folder.deleteFailed', { n: failedCount }))
   }
 
+  /** 卡片悬浮操作条：任务卡没有课件文件，不显示「导出 PPT」 */
+  function renderCardActions(
+    course: GeneratedCourse,
+    menuOpen: boolean,
+    exporting = false,
+    includeExport = true,
+  ) {
+    return (
+      <div
+        className="history-card-actions"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        <button
+          className={`history-act-btn ${menuOpen ? 'is-active' : ''}`}
+          type="button"
+          title={t('history.moveTo')}
+          aria-label={t('history.moveTo')}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuId((prev) => (prev === course.id ? '' : course.id))}
+        >
+          <MoveIcon />
+        </button>
+        <button
+          className="history-act-btn"
+          type="button"
+          title={t('history.rename')}
+          aria-label={t('history.rename')}
+          onClick={() => startRename(course)}
+        >
+          <PencilIcon />
+        </button>
+        {includeExport ? (
+          <button
+            className="history-act-btn"
+            type="button"
+            title={exporting ? t('history.exporting') : t('history.exportPpt')}
+            aria-label={t('history.exportPpt')}
+            aria-busy={exporting}
+            disabled={Boolean(exportingId)}
+            onClick={() => handleExportPpt(course)}
+          >
+            {exporting ? <SpinnerIcon /> : <DownloadIcon />}
+          </button>
+        ) : null}
+        <button
+          className="history-act-btn is-danger"
+          type="button"
+          title={t('history.delete')}
+          aria-label={t('history.delete')}
+          onClick={() => openDelete(course)}
+        >
+          <TrashIcon />
+        </button>
+      </div>
+    )
+  }
+
+  /** 「移动到文件夹」下拉：课件卡与任务卡共用，courseId 即卡片 id */
+  function renderMoveMenu(course: GeneratedCourse) {
+    const currentFolderId = folderIdOf(course.id)
+    return (
+      <div
+        className="history-menu"
+        role="menu"
+        aria-label={t('history.moveTo')}
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        <p className="history-menu-title">{t('history.moveTo')}</p>
+
+        <button
+          className="history-menu-item"
+          type="button"
+          role="menuitemradio"
+          aria-checked={currentFolderId === ''}
+          onClick={() => handlePickFolder('', course)}
+        >
+          <span className="history-menu-label">{t('history.ungrouped')}</span>
+          {currentFolderId === '' ? (
+            <span className="history-menu-check" aria-hidden="true">
+              <CheckIcon />
+            </span>
+          ) : null}
+        </button>
+
+        {folders.map((folder) => {
+          const active = currentFolderId === folder.id
+          return (
+            <button
+              key={folder.id}
+              className="history-menu-item"
+              type="button"
+              role="menuitemradio"
+              aria-checked={active}
+              onClick={() => handlePickFolder(folder.id, course)}
+            >
+              <span className="history-menu-label">{folder.name}</span>
+              {active ? (
+                <span className="history-menu-check" aria-hidden="true">
+                  <CheckIcon />
+                </span>
+              ) : null}
+            </button>
+          )
+        })}
+
+        <span className="history-menu-sep" aria-hidden="true" />
+        <button
+          className="history-menu-item is-create"
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            setPendingMoveId(course.id)
+            setMenuId('')
+            setFolderModalOpen(true)
+          }}
+        >
+          <span className="history-menu-icon" aria-hidden="true">
+            <PlusIcon />
+          </span>
+          <span className="history-menu-label">{t('history.newFolder')}</span>
+        </button>
+      </div>
+    )
+  }
+
   /** 课程卡片：封面 + 时间 + 标题 + 悬浮操作（移动 / 改名 / 导出 PPT / 删除） */
   function renderCourseCard(course: GeneratedCourse) {
     // 进行中 / 已停止的任务没有课件文件，用独立占位卡片展示后台状态
@@ -609,6 +748,9 @@ export default function HistorySection({
       const status = course.status || ''
       const loading = status === 'preparing' || status === 'generating'
       const reviewable = status === 'awaiting_review'
+      const menuOpen = menuId === course.id
+      const renaming = renamingId === course.id
+      const showActions = TASK_ACTION_STATUSES.has(status)
       // 所有任务记录都可点击进入：进行中恢复进度，待审核回填，终态可重新生成
       const statusKey: MessageKey =
         status === 'preparing' ? 'history.task.preparing'
@@ -619,7 +761,7 @@ export default function HistorySection({
       const resume = () => onResumeTask(course.taskId || course.id)
       return (
         <div
-          className={`history-card history-task ${loading ? 'is-loading' : ''} is-review`}
+          className={`history-card history-task ${loading ? 'is-loading' : ''} is-review ${menuOpen ? 'is-menu-open' : ''}`}
           role="button"
           tabIndex={0}
           onClick={resume}
@@ -635,13 +777,38 @@ export default function HistorySection({
             <span className="history-task-icon" aria-hidden="true">
               {loading ? <SpinnerIcon /> : <ClockIcon />}
             </span>
+            {showActions ? renderCardActions(course, menuOpen, false, false) : null}
           </div>
           <div className="history-row">
             <span className="history-date">
               <ClockIcon />
               {formatWhen(course.createdAt, lang, t)}
             </span>
-            <span className="history-name">{displayName(course)}</span>
+            {renaming ? (
+              <input
+                className="history-name-input"
+                value={renameValue}
+                maxLength={REMARK_MAX}
+                autoFocus
+                aria-label={t('history.rename')}
+                title={t('history.renameHint')}
+                onClick={(event) => event.stopPropagation()}
+                onChange={(event) => setRenameValue(event.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(event) => {
+                  event.stopPropagation()
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    commitRename()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    cancelRename()
+                  }
+                }}
+              />
+            ) : (
+              <span className="history-name">{displayName(course)}</span>
+            )}
             <span className="history-open" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none">
                 <path
@@ -658,6 +825,7 @@ export default function HistorySection({
             {loading ? <SpinnerIcon /> : null}
             <span>{t(statusKey)}</span>
           </div>
+          {menuOpen ? renderMoveMenu(course) : null}
         </div>
       )
     }
@@ -668,7 +836,6 @@ export default function HistorySection({
     const menuOpen = menuId === course.id
     const renaming = renamingId === course.id
     const exporting = exportingId === course.id
-    const currentFolderId = folderIdOf(course.id)
 
     return (
       <div
@@ -713,52 +880,7 @@ export default function HistorySection({
           </span>
 
           {/* 悬浮操作条：点击不冒泡到卡片，避免误打开课件 */}
-          <div
-            className="history-card-actions"
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-          >
-            <button
-              className={`history-act-btn ${menuOpen ? 'is-active' : ''}`}
-              type="button"
-              title={t('history.moveTo')}
-              aria-label={t('history.moveTo')}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuId((prev) => (prev === course.id ? '' : course.id))}
-            >
-              <MoveIcon />
-            </button>
-            <button
-              className="history-act-btn"
-              type="button"
-              title={t('history.rename')}
-              aria-label={t('history.rename')}
-              onClick={() => startRename(course)}
-            >
-              <PencilIcon />
-            </button>
-            <button
-              className="history-act-btn"
-              type="button"
-              title={exporting ? t('history.exporting') : t('history.exportPpt')}
-              aria-label={t('history.exportPpt')}
-              aria-busy={exporting}
-              disabled={Boolean(exportingId)}
-              onClick={() => handleExportPpt(course)}
-            >
-              {exporting ? <SpinnerIcon /> : <DownloadIcon />}
-            </button>
-            <button
-              className="history-act-btn is-danger"
-              type="button"
-              title={t('history.delete')}
-              aria-label={t('history.delete')}
-              onClick={() => openDelete(course)}
-            >
-              <TrashIcon />
-            </button>
-          </div>
+          {renderCardActions(course, menuOpen, exporting)}
         </div>
 
         <div className="history-row">
@@ -804,70 +926,7 @@ export default function HistorySection({
           </span>
         </div>
 
-        {menuOpen ? (
-          <div
-            className="history-menu"
-            role="menu"
-            aria-label={t('history.moveTo')}
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-          >
-            <p className="history-menu-title">{t('history.moveTo')}</p>
-
-            <button
-              className="history-menu-item"
-              type="button"
-              role="menuitemradio"
-              aria-checked={currentFolderId === ''}
-              onClick={() => handlePickFolder('', course)}
-            >
-              <span className="history-menu-label">{t('history.ungrouped')}</span>
-              {currentFolderId === '' ? (
-                <span className="history-menu-check" aria-hidden="true">
-                  <CheckIcon />
-                </span>
-              ) : null}
-            </button>
-
-            {folders.map((folder) => {
-              const active = currentFolderId === folder.id
-              return (
-                <button
-                  key={folder.id}
-                  className="history-menu-item"
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  onClick={() => handlePickFolder(folder.id, course)}
-                >
-                  <span className="history-menu-label">{folder.name}</span>
-                  {active ? (
-                    <span className="history-menu-check" aria-hidden="true">
-                      <CheckIcon />
-                    </span>
-                  ) : null}
-                </button>
-              )
-            })}
-
-            <span className="history-menu-sep" aria-hidden="true" />
-            <button
-              className="history-menu-item is-create"
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setPendingMoveId(course.id)
-                setMenuId('')
-                setFolderModalOpen(true)
-              }}
-            >
-              <span className="history-menu-icon" aria-hidden="true">
-                <PlusIcon />
-              </span>
-              <span className="history-menu-label">{t('history.newFolder')}</span>
-            </button>
-          </div>
-        ) : null}
+        {menuOpen ? renderMoveMenu(course) : null}
       </div>
     )
   }
@@ -1247,7 +1306,10 @@ export default function HistorySection({
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title={t('history.deleteTitle')}
+        title={t(deleteTarget?.kind === 'task' ? 'history.task.deleteTitle' : 'history.deleteTitle')}
+        description={t(
+          deleteTarget?.kind === 'task' ? 'history.task.deleteDesc' : 'history.deleteDesc',
+        )}
         error={deleteError}
         confirmLabel={t('history.delete')}
         cancelLabel={t('common.cancel')}
