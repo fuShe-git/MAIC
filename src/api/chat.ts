@@ -7,6 +7,8 @@ export interface PageItem {
   ind: number
   context: string
   htmlpage: string
+  /** 页面变体；'diagram' 表示这一页是交互式流程图 */
+  pageKind?: string
 }
 
 /** 大纲模块：title/context 一一对应（知识点标题与口播讲稿） */
@@ -18,6 +20,8 @@ export interface OutlineModule {
   summary?: string
   /** 前端标记：用户手动新增的页面（仅用于删除与重新生成判断，提交后端无害） */
   isNew?: boolean
+  /** 页面变体；'diagram' 表示这一页要生成「上一步/下一步」逐步揭示的流程图 */
+  pageKind?: string
 }
 
 /** 生成进度步骤（v4 新增 safety | quiz | confirm | retry） */

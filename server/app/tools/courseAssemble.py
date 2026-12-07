@@ -20,6 +20,7 @@ from html import escape
 from pathlib import Path
 
 from app.core.paths import user_audio_dir
+from app.prompts.diagram_content import inject_diagram_enhance
 from app.tools.audioOss import oss_enabled
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,14 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   var rate = 1;
   var volume = 1;
 
+  // 向当前页 iframe 转发 widget 消息：流程图页据此重置或推进节点
+  function postToActivePage(data) {
+    var frame = pages[idx];
+    if (frame && frame.contentWindow) {
+      try { frame.contentWindow.postMessage(data, '*'); } catch (e) {}
+    }
+  }
+
   function clamp(value, min, max) {
     var n = parseFloat(value);
     return isFinite(n) ? Math.min(max, Math.max(min, n)) : min;
@@ -132,8 +141,11 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
       }
       return;
     }
+    var pageChanged = (idx !== i);
     idx = i;
     render();
+    // 切到流程图页时从第 1 步重新揭示，避免回到旧进度
+    if (pageChanged) postToActivePage({ type: 'RESET_DIAGRAM' });
     player.pause();
     clearTimeout(timer); timer = null;
     remaining = 0;
@@ -200,8 +212,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     clearTimeout(timer); timer = null;
     remaining = 0;
     loadedInd = -1;
+    var pageChanged = (idx !== next);
     idx = next;
     render();
+    if (pageChanged) postToActivePage({ type: 'RESET_DIAGRAM' });
     playing = false;
     syncBtn();
   }
@@ -214,8 +228,21 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     setAutoPlay: function (value) { autoPlay = !!value; },
     setRate: function (value) { rate = clamp(value || 1, 0.25, 4); applyAudioSettings(); },
     setVolume: function (value) { volume = clamp(value || 0, 0, 1); applyAudioSettings(); },
-    goTo: goTo
+    goTo: goTo,
+    // 流程图专用：推进到指定节点，或重置到第 1 步
+    revealNode: function (id) {
+      postToActivePage({ type: 'REVEAL_ELEMENT', target: '#node-' + String(id) });
+    },
+    resetDiagram: function () { postToActivePage({ type: 'RESET_DIAGRAM' }); }
   };
+
+  // 外部（父页面）也可直接向课件 postMessage 下发 widget 动作
+  window.addEventListener('message', function (e) {
+    if (!e.data || typeof e.data !== 'object') return;
+    if (e.data.type === 'REVEAL_ELEMENT' || e.data.type === 'RESET_DIAGRAM') {
+      postToActivePage(e.data);
+    }
+  });
 
   // 重新观看：从第一页重播（前端底部「重新观看」按钮派发该事件）
   document.addEventListener('course:rewatch', function () { play(0); });
@@ -285,10 +312,23 @@ def build_course_html(
         else:
             # OSS 未配置（本地开发）：保留旧的 base64 内嵌，课件仍可离线播放
             uri = _audio_data_uri(audio.get("audio_path") or "")
-        srcdoc = escape(str(page.get("htmlpage") or ""), quote=True)
+        page_html = str(page.get("htmlpage") or "")
+        page_kind = (
+            "diagram"
+            if str(page.get("pageKind") or "").strip().lower() == "diagram"
+            else ""
+        )
+        # 旧课件可能没有 pageKind，按 HTML 特征识别流程图并补注入点击详情兜底
+        if page_kind == "diagram" or (
+            'id="widget-config"' in page_html and "revealOrder" in page_html
+        ):
+            page_html = inject_diagram_enhance(page_html)
+        srcdoc = escape(page_html, quote=True)
         frames.append(
             '<iframe class="page" data-ind="{}" data-duration="{:.2f}" data-audio="{}" '
-            'srcdoc="{}"></iframe>'.format(ind, duration, uri, srcdoc)
+            'data-page-kind="{}" srcdoc="{}"></iframe>'.format(
+                ind, duration, uri, escape(page_kind, quote=True), srcdoc
+            )
         )
 
     return (

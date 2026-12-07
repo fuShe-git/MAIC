@@ -27,6 +27,11 @@ class CatalogModule(TypedDict):
     title: list[str]    # 该页面内各知识点的标题
     context: list[str]  # 与 title 一一对应的口播讲稿（130~200 字，口语连贯）
     summary: str        # 本页简介（旧数据可能缺失，读取时用空串兜底）
+    # 页面变体：'diagram' 表示这一页要做成可逐步揭示的交互式流程图；
+    # 空串 / 缺失表示普通两栏页面。旧快照没有该键，读取一律用 .get('pageKind')。
+    pageKind: str
+    # 主管合并流程页时给出的完整流程标题（可选）
+    diagramTitle: str
 
 
 class ThemeTemplate(TypedDict):
@@ -58,6 +63,8 @@ class PageModule(TypedDict):
     ind: int       # 序号，与前面对应
     context: str   # 本部分大纲，即标题 + 口播讲稿
     htmlpage: str  # 本部分对应的页面，HTML 代码
+    # 与 CatalogModule.pageKind 对齐；组装课件时写入 iframe 的 data-page-kind
+    pageKind: str
 
 
 # ── reducer（合并器）─────────────────────────────────────────────────────────
@@ -165,6 +172,7 @@ class SimpleState(TypedDict, total=False):
     threadId: str            # LangGraph thread_id（检查点/恢复执行的键）
     outputUnsafe: bool       # safety_output 判定课件文本违规
     dispatch: list[str]      # 主管本轮决策：要派发的子 agent 名（路由转 Send 用）
+    diagramDecided: bool     # 主管是否已判定过流程页（避免每轮重复判定）
     snapshot: dict           # 多轮/重试用的历史产物快照
     inputChecked: bool       # True 表示输入违规校验已由前置预检完成
     strictTopic: bool        # True 时意图分析不允许用用户输入兜底主题（预检专用）

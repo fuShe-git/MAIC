@@ -35,9 +35,9 @@ from app.agent.agent import (
     set_output_lang,
 )
 from app.agent.agents.assemble_agent import (
-    _append_quiz_section,
-    _quiz_section,
+    attach_quiz_page,
     build_course_cover,
+    build_quiz_page_html,
 )
 from app.agent.agents.intent_agent import intent_agent
 from app.agent.agents.safety_agent import check_text
@@ -1272,7 +1272,7 @@ async def _retry_failed_pages(
 
     # 重组装：写回原课件文件（URL 稳定），保留练习片段
     course_html = build_course_html(topic, new_pages, new_audios)
-    course_html = _append_quiz_section(course_html, _quiz_section(quiz_list))
+    course_html = attach_quiz_page(course_html, build_quiz_page_html(quiz_list, page_no=len(new_pages) + 1))
     if course_html_path:
         Path(course_html_path).write_text(course_html, encoding="utf-8")
     else:

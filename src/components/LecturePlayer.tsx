@@ -3,6 +3,7 @@ import type { CSSProperties } from 'react'
 import type { PageItem } from '../api/chat'
 import { buildOutlineItems, parsePageNumber, parsePageTotal } from '../utils/courseContext'
 import { goToCoursePage } from '../utils/coursewareControl'
+import { enhanceDiagramFrame, enhanceDiagramPages } from '../utils/diagramEnhance'
 import { pickCourseSource } from '../utils/courseSource'
 import type { CourseSourceKind } from '../utils/courseSource'
 import { useAutoHideControls } from '../hooks/useAutoHideControls'
@@ -316,6 +317,9 @@ export default function LecturePlayer({
       setQuizPage(null)
     }
     courseBodyRef.current = doc.body
+    // 旧课件的流程图页也支持点击任意节点看详情（内层 iframe 可能稍后才就绪）
+    enhanceDiagramPages(doc)
+    window.setTimeout(() => enhanceDiagramPages(doc), 800)
     setFrameReady(true)
     syncFromFrame()
   }, [markFailed, syncFromFrame])
@@ -598,6 +602,7 @@ export default function LecturePlayer({
               className="lp-iframe"
               srcDoc={usablePages[pageIndex]?.htmlpage ?? ''}
               title={`课件第 ${pageIndex + 1} 页`}
+              onLoad={(event) => enhanceDiagramFrame(event.currentTarget)}
             />
           )}
 

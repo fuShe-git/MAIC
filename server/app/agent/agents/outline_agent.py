@@ -70,6 +70,7 @@ async def _continue_catalog(topic: str, docs: list[str], existing: list) -> list
             "title": m["title"],
             "context": m["context"],
             "summary": m.get("summary", ""),
+            "pageKind": m.get("pageKind", ""),
         }
         for i, m in enumerate(new_modules, 1)
     ]
@@ -104,6 +105,7 @@ async def _revise_catalog(topic: str, docs: list[str], existing: list, revise_in
                 "title": revised[0]["title"],
                 "context": revised[0]["context"],
                 "summary": revised[0].get("summary", module.get("summary", "")),
+                "pageKind": revised[0].get("pageKind", module.get("pageKind", "")),
             }
         else:
             logger.warning("第 %s 页改写解析失败，保留原文：%s", module.get("ind"), raw)
