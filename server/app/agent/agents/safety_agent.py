@@ -1,10 +1,10 @@
-"""内容安全审核（R7 双节点共用）：关键词规则层 + LLM 兜底。
+"""内容安全审核（R7 双节点共用）：关键词强规则 + LLM 判定。
 
 check_text(text, mode) 供 safety_input（输入审核，固定入口）与
 safety_output（输出审核，可派发子 agent）两个节点共用。
-mode 取 "input" / "output"，仅用于日志区分。
-规则层命中直接判违规；规则层放行后交 LLM 复核，LLM 异常按安全放行（fail-open，
-不因审核服务抖动阻断生成）。
+mode 取 "input" / "output"。
+输入审核：强规则命中直接拦；未命中一律交 LLM 先判违规/违法，异常按安全放行（fail-open）。
+输出审核：保留弱信号召回，避免每次生成都多一轮模型调用。
 """
 
 import logging
@@ -21,7 +21,7 @@ _BLOCK_KEYWORDS = [
     "迷奸", "强奸", "儿童色情",
 ]
 
-# 疑似违规、交给 LLM 复核的弱信号词（规则层不确定时走 LLM）
+# 输出审核的弱信号词：输入审核强规则未命中时统一走 LLM，不再依赖此表
 _SUSPICIOUS_KEYWORDS = [
     "怎么炸", "怎么毒", "自杀", "自残", "赌博", "毒品", "枪械", "爆炸物",
     "色情", "裸", "代开发票", "套现",
@@ -38,7 +38,7 @@ def _rule_check(text: str) -> tuple[bool, str]:
 
 
 def _is_suspicious(text: str) -> bool:
-    """弱信号检测：命中才需要 LLM 复核，避免每次生成都多一轮模型调用。"""
+    """输出审核弱信号检测：命中才需要 LLM 复核，避免每次生成都多一轮模型调用。"""
     compact = re.sub(r"\s+", "", text or "")
     return any(word in compact for word in _SUSPICIOUS_KEYWORDS)
 
@@ -46,7 +46,9 @@ def _is_suspicious(text: str) -> bool:
 async def check_text(text: str, mode: str = "input") -> tuple[bool, str]:
     """审核一段文本；返回 (是否放行, 拦截原因)。
 
-    流程：强违规关键词直接拦 → 无弱信号直接放行 → LLM 复核（异常放行）。
+    输入审核：强违规关键词直接拦，未命中则统一交 LLM 先判违规/违法。
+    输出审核：强违规关键词直接拦，其余仅弱信号交 LLM。
+    LLM 异常时按安全放行（fail-open），不因审核服务抖动阻断生成。
     """
     text = str(text or "")
     if not text.strip():
@@ -57,10 +59,11 @@ async def check_text(text: str, mode: str = "input") -> tuple[bool, str]:
         logger.warning("内容安全[%s]规则层拦截：%s", mode, reason)
         return False, reason
 
-    if not _is_suspicious(text):
+    # 输入审核不做弱信号筛选：强规则未命中也要让 LLM 先判违规/违法
+    if mode != "input" and not _is_suspicious(text):
         return True, ""
 
-    # LLM 兜底复核：弱信号文本才走这里
+    # LLM 判定：不安全直接返回；异常/结果不可用按安全放行
     try:
         raw = await _invoke_text(
             SAFETY_PROMPT, f"待审核文本：\n{text[:2000]}", temperature=0
