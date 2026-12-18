@@ -299,6 +299,55 @@
   height: 16px;
 }
 
+/* 进行中的生成任务：没有封面，用大号状态图标 + 状态文案占位 */
+.history-task {
+  cursor: default;
+}
+
+.history-task.is-review {
+  cursor: pointer;
+}
+
+.history-task-cover {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 30% 20%, rgba(139, 123, 255, 0.3), transparent 60%),
+    linear-gradient(135deg, rgba(71, 62, 140, 0.55), rgba(33, 96, 105, 0.5));
+}
+
+.history-task-icon {
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.history-task-icon svg {
+  width: 30px;
+  height: 30px;
+}
+
+.history-task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.history-task-status .spin-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.history-task:not(.is-loading) .history-task-status {
+  color: var(--text-faint);
+}
+
 /* ---------- 卡片悬浮操作：移动到文件夹 / 重命名 / 删除 ---------- */
 
 .history-card-actions {

@@ -26,7 +26,12 @@ from app.agent.state import (
     PageModule,
     SimpleState,
 )
-from app.tools.milvus import embed_text, get_client, hybrid_search
+from app.prompts.diagram_content import (
+    DIAGRAM_CONTENT_PROMPT,
+    build_diagram_user_prompt,
+    inject_diagram_enhance,
+)
+from app.tools.milvus import collection_name_for, embed_text, get_client, hybrid_search
 
 # ── langchain 版本兼容垫片 ─────────────────────────────────────────────────
 # langchain-core 0.3.x 的 globals.py 会读取根包 langchain 的 debug / verbose /
@@ -186,9 +191,10 @@ QUIZ_PROMPT = """你是 MAIC 的出题助手，负责根据课件大纲生成课
 输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
 示例：{"quizList": [{"question": "三国杀中主公的胜利条件是什么？", "options": ["清掉反贼", "清掉反贼和内奸", "击杀主公", "活到最后"], "answer": [1], "analysis": "主公与忠臣需清掉反贼和内奸才能获胜。"}, {"question": "以下哪些属于主公的胜利条件？", "options": ["反贼全部阵亡", "内奸独活", "主公存活", "忠臣全部阵亡"], "answer": [0, 2], "analysis": "反贼全灭且主公存活即获胜。"}]}"""
 
-SAFETY_PROMPT = """你是 MAIC 的内容安全审核助手，负责判断一段文本是否包含违规内容。
+SAFETY_PROMPT = """你是 MAIC 的内容安全审核助手，负责先判断一段文本是否包含违规/违法内容。
 
 违规范围：色情低俗、暴力血腥、违法犯罪（赌博/毒品/诈骗等）、自残自杀引导、政治敏感、人身攻击辱骂。
+询问违法或危险物品的制作流程、方法、配方、教程，即使包装成“知识讲解”，也按违规处理；仅讨论历史、原理、科普背景且不提供可操作步骤的内容不算违规。
 正常的知识讲解（包括游戏规则、历史战争、医学常识）不算违规。
 
 输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
@@ -465,6 +471,11 @@ def _page_snippet(text: str, limit: int = PAGE_CARD_MAX_CHARS) -> str:
     return snippet
 
 
+def _normalize_page_kind(value) -> str:
+    """页面变体只允许 'diagram'，缺失或非法值一律归一为空串（普通页）。"""
+    return "diagram" if str(value or "").strip().lower() == "diagram" else ""
+
+
 def _normalize_catalog(data: dict) -> list[CatalogModule]:
     """校验并规整模型给出的大纲：清洗讲稿、title 与 context 按短的截齐、ind 重新连续编号。"""
     catalog: list[CatalogModule] = []
@@ -486,6 +497,7 @@ def _normalize_catalog(data: dict) -> list[CatalogModule]:
                 "title": titles[:count],
                 "context": contexts[:count],
                 "summary": summary,
+                "pageKind": _normalize_page_kind(item.get("pageKind")),
             }
         )
     return catalog
@@ -509,6 +521,7 @@ def _normalize_plan(data: dict) -> list[CatalogModule]:
                 "title": titles,
                 "context": [],
                 "summary": summary,
+                "pageKind": _normalize_page_kind(item.get("pageKind")),
             }
         )
     return plan
@@ -580,6 +593,10 @@ async def _split_oversized_modules(modules: list[CatalogModule]) -> list[Catalog
         titles = list(module.get("title") or [])
         contexts = list(module.get("context") or [])
         summary = str(module.get("summary") or "").strip()
+        # 流程图页由主管合并成完整节点列表，拆开会变成多个残缺流程，必须整页保留
+        if _normalize_page_kind(module.get("pageKind")) == "diagram":
+            result.append(dict(module))
+            continue
         if len(titles) <= MAX_POINTS_PER_PAGE:
             result.append(dict(module))
             continue
@@ -632,17 +649,22 @@ def _module_outline(module: CatalogModule) -> str:
     )
 
 
-def _retrieve_docs(topic: str, top_k: int = RAG_TOP_K) -> list[str]:
-    """同步检索三国杀知识库（混合检索：语义 + BM25 关键词），返回命中的原文。
+def _retrieve_docs(topic: str, phone: str, top_k: int = RAG_TOP_K) -> list[str]:
+    """同步检索当前用户的三国杀知识库（混合检索：语义 + BM25 关键词）。
 
     混合检索的两路输入：dense 路要查询向量，sparse 路要查询原文，因此向量化和原文都要传。
+    集合按手机号隔离；用户还没建过知识库时直接返回空，不影响课件生成。
     """
     client = get_client()
+    collection_name = collection_name_for(phone)
+    if not client.has_collection(collection_name):
+        return []
     hits = hybrid_search(
         client,
-        query_vector=embed_text(topic),
+        query_vector=embed_text(topic, phone),
         query_text=topic,
         limit=top_k,
+        collection_name=collection_name,
     )
     return [
         str(hit.get("page_content") or "").strip()
@@ -651,10 +673,10 @@ def _retrieve_docs(topic: str, top_k: int = RAG_TOP_K) -> list[str]:
     ]
 
 
-async def _search_sanguosha_docs(topic: str) -> list[str]:
-    """在线程里执行检索：pymilvus 与 embedding 都是同步网络 IO，直接调用会阻塞事件循环。"""
+async def _search_sanguosha_docs(topic: str, phone: str) -> list[str]:
+    """在线程里执行当前用户的检索：pymilvus 与 embedding 都是同步网络 IO。"""
     try:
-        return await asyncio.to_thread(_retrieve_docs, topic)
+        return await asyncio.to_thread(_retrieve_docs, topic, phone)
     except Exception as exc:  # 知识库不可用不该中断整堂课，降级为纯模型知识
         logger.warning("三国杀资料检索失败，改用模型自身知识：%s", exc)
         return []
@@ -732,6 +754,7 @@ async def _fill_scripts(topic: str, plan: list[CatalogModule]) -> list[CatalogMo
                 "title": list(module["title"]),
                 "context": contexts,
                 "summary": module["summary"],
+                "pageKind": module.get("pageKind", ""),
             }
         )
     return catalog
@@ -770,6 +793,7 @@ async def _build_catalog(topic: str, docs: list[str], hint: str = "") -> list[Ca
                 "title": [topic],
                 "context": [f"围绕「{topic}」的核心概念、基础流程与常见要点展开讲解。"],
                 "summary": f"从核心概念出发，理解「{topic}」的基础流程与常见要点。",
+                "pageKind": "",
             }
         ]
 
@@ -980,6 +1004,37 @@ async def _ensure_new_module_content(topic: str, catalog: list) -> Optional[list
     return updated if changed else None
 
 
+async def _build_diagram_page(
+    topic: str,
+    module: CatalogModule,
+    total: int,
+    on_error: Optional[Callable[[Exception], None]] = None,
+    theme: Optional[dict] = None,
+) -> str:
+    """生成可点击「上一步/下一步」逐步揭示节点的流程图页。
+
+    流程图是一份自带 SVG 与 JS 的完整 HTML，仍走现有 htmlpage 通道渲染。
+    模型输出不合格（缺脚本、非完整文档）或调用失败时回退普通页面，保证链路不断。
+    """
+    user_prompt = build_diagram_user_prompt(topic, module, total, theme)
+    try:
+        raw = await _invoke_text(DIAGRAM_CONTENT_PROMPT, user_prompt, temperature=0.5)
+    except Exception as exc:
+        logger.warning("第 %s 页流程图生成失败，回退普通页面：%s", module["ind"], exc)
+        if on_error is not None:
+            on_error(exc)
+        return await _build_page_raw(topic, {**module, "pageKind": ""}, total, on_error, theme)
+
+    page = _clean_html(raw)
+    lower = page.lower()
+    if "<html" in lower and "<script" in lower and "revealorder" in lower:
+        return inject_diagram_enhance(page)
+    logger.warning("第 %s 页流程图输出不合格，回退普通页面：%s", module["ind"], raw[:200])
+    if on_error is not None:
+        on_error(RuntimeError("流程图输出不是可用的自包含 HTML 文档"))
+    return await _build_page_raw(topic, {**module, "pageKind": ""}, total, on_error, theme)
+
+
 async def _build_page(
     topic: str,
     module: CatalogModule,
@@ -992,8 +1047,12 @@ async def _build_page(
     出口统一注入自适配脚本：任一路径（模型页 / 片段包装 / 兜底页）产出的
     页面在窄容器里溢出时都会自动缩回一屏内，不再出现滚动条和内容裁切。
     on_error：页面降级到兜底模板时的回调（供 page_agent 上报失败清单），默认不通知。
-    theme：用户所选 PPT 样式；空值时沿用默认暖色简约风。"""
-    return _inject_fit(await _build_page_raw(topic, module, total, on_error, theme))
+    theme：用户所选 PPT 样式；空值时沿用默认暖色简约风。
+    流程图页自身已按一屏布局，跳过 zoom 注入以免干扰固定定位的步骤控件。"""
+    html = await _build_page_raw(topic, module, total, on_error, theme)
+    if _normalize_page_kind(module.get("pageKind")) == "diagram":
+        return html
+    return _inject_fit(html)
 
 
 async def _build_page_raw(
@@ -1004,6 +1063,9 @@ async def _build_page_raw(
     theme: Optional[dict] = None,
 ) -> str:
     """生成页面本体（不注入脚本），失败时回退到兜底模板。"""
+    if _normalize_page_kind(module.get("pageKind")) == "diagram":
+        return await _build_diagram_page(topic, module, total, on_error, theme)
+
     point_count = len(module.get("title") or [])
     user_prompt = (
         f"整套课件主题（页面顶部课程名必须使用原文，不可改写或缩窄）：{topic}\n"

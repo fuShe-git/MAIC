@@ -3,11 +3,13 @@ import type { CSSProperties } from 'react'
 import type { PageItem } from '../api/chat'
 import { buildOutlineItems, parsePageNumber, parsePageTotal } from '../utils/courseContext'
 import { goToCoursePage } from '../utils/coursewareControl'
+import { enhanceDiagramFrame, enhanceDiagramPages } from '../utils/diagramEnhance'
 import { pickCourseSource } from '../utils/courseSource'
 import type { CourseSourceKind } from '../utils/courseSource'
 import { useAutoHideControls } from '../hooks/useAutoHideControls'
 import { useFullscreen, usePlaybackSettings } from '../hooks/usePlaybackSettings'
 import { useTheme } from '../theme/context'
+import { useI18n } from '../i18n/context'
 import DiscussionPanel from './DiscussionPanel'
 import LectureControls from './LectureControls'
 import type { LectureControlsProps } from './LectureControls'
@@ -35,7 +37,7 @@ export interface LecturePlayerProps {
   onBack: () => void
 }
 
-/** 课件 HTML 体积大（1~2MB 含 base64 音频），超过该时长仍未加载视为失败并降级 */
+/** 课件 HTML 已改为音频 OSS 直链，体积通常只有几十 KB；保留超时容错应对弱网 */
 const LOAD_TIMEOUT_MS = 15_000
 /** 轮询课件内部页码 / 播放态的间隔 */
 const POLL_MS = 400
@@ -69,6 +71,8 @@ export default function LecturePlayer({
   const [playing, setPlaying] = useState(false)
   /** 课件已进入课后练习：底部控制区切换为「重新观看」 */
   const [quizMode, setQuizMode] = useState(false)
+  /** 课件里的练习页：作为大纲最后一项，允许直接跳入而不必等上一页播完 */
+  const [quizPage, setQuizPage] = useState<{ index: number; html: string } | null>(null)
   /** 逐页兜底模式下的当前页下标 */
   const [pageIndex, setPageIndex] = useState(0)
   const [videoTime, setVideoTime] = useState(0)
@@ -153,6 +157,7 @@ export default function LecturePlayer({
   const fsControls = useAutoHideControls(isFullscreen)
   const { poke: pokeFsControls } = fsControls
   const { resolved: theme } = useTheme()
+  const { t } = useI18n()
 
   // 课件 body 是从顶部起排的，全屏放大后舞台会贴顶偏上；这里让它垂直居中
   useEffect(() => {
@@ -209,7 +214,19 @@ export default function LecturePlayer({
     () => pageList.filter((page) => page.htmlpage.trim()),
     [pageList],
   )
-  const outlineItems = useMemo(() => buildOutlineItems(pageList), [pageList])
+  const outlineItems = useMemo(() => {
+    const items = buildOutlineItems(pageList)
+    if (!quizPage) return items
+    return [
+      ...items,
+      {
+        ind: quizPage.index + 1,
+        page: items.length + 1,
+        title: t('generate.step.quiz'),
+        htmlpage: quizPage.html,
+      },
+    ]
+  }, [pageList, quizPage, t])
 
   const markFailed = useCallback((kind: CourseSourceKind) => {
     setFailed((prev) => (prev.includes(kind) ? prev : [...prev, kind]))
@@ -225,6 +242,7 @@ export default function LecturePlayer({
     setPlaying(false)
     setPageIndex(0)
     setQuizMode(false)
+    setQuizPage(null)
   }
 
   useEffect(() => {
@@ -287,7 +305,21 @@ export default function LecturePlayer({
     // 内部原生按钮收编到底部按钮区：隐藏而非删除，保留 DOM 供程序化 click
     const controls = doc.querySelector('.controls') as HTMLElement | null
     if (controls) controls.style.display = 'none'
+    // 课件里的练习页也纳入大纲，作为最后一页，可直接点击进入
+    const quizFrame = doc.querySelector('.page[data-quiz-page="1"]')
+    if (quizFrame) {
+      const frames = Array.from(doc.querySelectorAll('.page'))
+      setQuizPage({
+        index: frames.indexOf(quizFrame),
+        html: quizFrame.getAttribute('srcdoc') ?? '',
+      })
+    } else {
+      setQuizPage(null)
+    }
     courseBodyRef.current = doc.body
+    // 旧课件的流程图页也支持点击任意节点看详情（内层 iframe 可能稍后才就绪）
+    enhanceDiagramPages(doc)
+    window.setTimeout(() => enhanceDiagramPages(doc), 800)
     setFrameReady(true)
     syncFromFrame()
   }, [markFailed, syncFromFrame])
@@ -570,6 +602,7 @@ export default function LecturePlayer({
               className="lp-iframe"
               srcDoc={usablePages[pageIndex]?.htmlpage ?? ''}
               title={`课件第 ${pageIndex + 1} 页`}
+              onLoad={(event) => enhanceDiagramFrame(event.currentTarget)}
             />
           )}
 

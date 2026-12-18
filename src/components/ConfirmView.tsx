@@ -28,6 +28,7 @@ function cloneModules(catalogList: OutlineModule[]): OutlineModule[] {
     context: [...module.context],
     summary: module.summary ?? '',
     isNew: module.isNew,
+    pageKind: module.pageKind,
   }))
 }
 
@@ -38,6 +39,7 @@ function cleanModules(modules: OutlineModule[]): OutlineModule[] {
     context: [...module.context],
     summary: (module.summary ?? '').trim(),
     isNew: module.isNew,
+    pageKind: module.pageKind,
   }))
 }
 
@@ -108,7 +110,7 @@ export default function ConfirmView({
     // 新页面主题留空，由用户自行填写，避免默认文案被当成有效内容
     setModules((prev) => [
       ...prev,
-      { ind: prev.length + 1, title: [''], context: [''], summary: '', isNew: true },
+      { ind: prev.length + 1, title: [''], context: [''], summary: '', isNew: true, pageKind: '' },
     ])
   }
 
@@ -181,6 +183,24 @@ export default function ConfirmView({
                   </svg>
                 </span>
                 <span className="pw-page-index">{t('confirm.pageIndex', { n: moduleIndex + 1 })}</span>
+                <button
+                  type="button"
+                  title="切换为交互式流程图（上一步/下一步逐步揭示节点）"
+                  aria-label="切换为交互式流程图"
+                  disabled={busy}
+                  onClick={() =>
+                    updateModule(moduleIndex, {
+                      pageKind: module.pageKind === 'diagram' ? '' : 'diagram',
+                    })
+                  }
+                  className={`cursor-pointer rounded-lg border px-2 py-0.5 text-[11px] leading-5 transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    module.pageKind === 'diagram'
+                      ? 'border-[#EC6520] bg-[#FFF3E8] text-[#C25100]'
+                      : 'border-[var(--border)] text-[var(--text-dim)]'
+                  }`}
+                >
+                  {module.pageKind === 'diagram' ? '流程图' : '普通页'}
+                </button>
                 {module.isNew ? (
                   <button
                     type="button"

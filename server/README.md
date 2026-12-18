@@ -46,6 +46,8 @@ server/
 ## 环境要求
 
 - Python 3.10 及以上（代码使用了 `list[str]`、`dict[str, str]` 等新语法）
+- MySQL 5.7 / 8.0+（业务数据存放处）：需提前创建数据库（默认 `maic`，字符集 `utf8mb4`），
+  账号需具备该库的建表与读写权限
 
 ## 安装与启动
 
@@ -59,10 +61,13 @@ python -m venv .venv
 # 2. 安装依赖
 pip install -r requirements.txt
 
-# 3. 准备环境变量（可选）
+# 3. 准备环境变量（按需修改 DB_* 连接信息）
 Copy-Item .env.example .env
 
-# 4. 启动服务
+# 4. 创建数据库（只需执行一次，字符集必须是 utf8mb4）
+mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS maic CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+
+# 5. 启动服务（启动时自动建表，表结构变更无需手工执行 DDL）
 python main.py
 ```
 
@@ -76,8 +81,8 @@ python main.py
 ## 生产启动
 
 1. 配置 `.env`：参考 `.env.example`，`DEBUG=false`，`CORS_ORIGINS` 填线上前端域名，
-   `MAIC_OUTPUT_DIR` 指向**持久化目录**（数据库与课件产物都在这里）。密钥建议由环境变量/密钥管理服务注入，
-   不要把 `.env` 提交仓库或打进镜像。
+   `MAIC_OUTPUT_DIR` 指向**持久化目录**（课件产物写在这里），`DB_*` 指向可用的 MySQL 实例。
+   密钥建议由环境变量/密钥管理服务注入，不要把 `.env` 提交仓库或打进镜像。
 2. 启动后端（需在 `server` 目录下，**单 worker**，不要加 `--reload`）：
    - Windows：`powershell -File start_prod.ps1`
    - Linux/macOS：`bash start_prod.sh`
@@ -104,7 +109,7 @@ python -m uvicorn app.main:app --reload --port 8001
 | GET | `/api/health` | 健康检查，返回 `{"status": "ok", "version": "0.1.0"}` |
 | POST | `/api/chat` | 对话接口，请求体 `{"message": "你好"}`，返回 `{"reply": "..."}` |
 | GET | `/api/llm-configs` | 列出大模型服务商 / 模型配置（API Key 已脱敏） |
-| POST | `/api/llm-configs` | 新建服务商配置，落库到 `outputs/maic.db` |
+| POST | `/api/llm-configs` | 新建服务商配置，落库到 MySQL（`llm_configs` 表） |
 | PUT | `/api/llm-configs/{id}` | 更新配置；`apiKey` 留空表示保留原密钥 |
 | DELETE | `/api/llm-configs/{id}` | 删除配置及其模型 |
 | GET | `/docs` | Swagger UI 交互式接口文档 |
@@ -122,8 +127,18 @@ python -m uvicorn app.main:app --reload --port 8001
 | `MODEL_NAME` | 无 | 系统默认大模型名称；未在前端选择自定义模型时生效 |
 | `API_KEY` | 无 | 系统默认大模型服务商密钥 |
 | `API_BASE_URL` | 无 | 系统默认兼容 OpenAI 协议的服务地址 |
+| `DB_HOST` | `localhost` | MySQL 主机名或 IP |
+| `DB_PORT` | `3306` | MySQL 端口 |
+| `DB_NAME` | `maic` | 数据库名，需提前创建且字符集为 `utf8mb4` |
+| `DB_USER` | `root` | 数据库账号，需具备建表与读写权限 |
+| `DB_PASSWORD` | 空 | 数据库密码 |
+| `DB_CHARSET` | `utf8mb4` | 连接字符集，存中文与 emoji 必须用 `utf8mb4` |
+| `DB_CONNECT_TIMEOUT` | `10` | 建立 TCP 连接的超时秒数 |
 
-> 前端「设置 → 大模型」中新增的服务商 / 模型会写入 `outputs/maic.db`，与 `.env` 里的系统默认模型并存：
+> 业务表（`courses`、`course_remarks`、`folders`、`folder_courses`、`llm_configs`、`llm_models`、
+> `embedding_config`）在服务启动时自动创建，无需手工执行 DDL；数据库不可用只记错误日志，不阻断服务启动。
+>
+> 前端「设置 → 大模型」中新增的服务商 / 模型会写入 MySQL，与 `.env` 里的系统默认模型并存：
 > 首页选中某个配置后，课件生成全链路（大纲 / 页面 / 测验）与课件内提问都会使用该模型；
 > 选择「系统默认」或未配置时回退上面的环境变量。浏览器旧版 localStorage 配置不再读取，
 > 首次打开设置页会自动清理，需要重新添加。

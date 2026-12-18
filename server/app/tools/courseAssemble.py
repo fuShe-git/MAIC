@@ -3,7 +3,10 @@
 组装策略：
     - 每页都是完整 HTML 文档，这里原样塞进 <iframe srcdoc>，天然隔离各页样式与脚本，
       互不干扰（下期接 <video> 素材也无需改动组装逻辑）；
-    - 旁白 mp3 以 base64 data URI 内嵌，课件单文件自包含，双击即可播放；
+    - 可选课后练习同样作为一页 iframe 放在最后一页课件之后：播完自动进入，
+      练习页停留等待作答，不再弹出确认按钮；
+    - 旁白 mp3 已上传阿里云 OSS 时，HTML 只存公共读直链，体积不再随音频膨胀；
+      OSS 未配置（本地开发）时回退旧的 base64 data URI 内嵌，课件仍可离线播放；
     - 播放控制是固定的原生 JS 模板（不经大模型）：播放/暂停切换，音频播完自动翻页，可手动上下页。
 
 对外可用函数：
@@ -16,7 +19,9 @@ import shutil
 from html import escape
 from pathlib import Path
 
-from app.agent.nodes import OUTPUT_DIR
+from app.core.paths import user_audio_dir
+from app.prompts.diagram_content import inject_diagram_enhance
+from app.tools.audioOss import oss_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,9 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 <body>
   <div class="stage">
 {{PAGES}}
+<!-- QUIZ_PAGE_START -->
+{{QUIZ_PAGE}}
+<!-- QUIZ_PAGE_END -->
   </div>
   <div class="controls">
     <button id="prev">上一页</button>
@@ -58,6 +66,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <script>
 (function () {
   var pages = Array.prototype.slice.call(document.querySelectorAll('.page'));
+  var quizPage = document.querySelector('.page[data-quiz-page="1"]');
+  var quizIndex = quizPage ? pages.indexOf(quizPage) : -1;
+  // 供练习页判断是否已有播放器接管 quiz-mode，老课件则需要练习页自己兼容
+  window.__courseQuizPage = quizIndex >= 0;
   var player = document.getElementById('player');
   var pageNum = document.getElementById('pageNum');
   var prevBtn = document.getElementById('prev');
@@ -73,6 +85,14 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   var rate = 1;
   var volume = 1;
 
+  // 向当前页 iframe 转发 widget 消息：流程图页据此重置或推进节点
+  function postToActivePage(data) {
+    var frame = pages[idx];
+    if (frame && frame.contentWindow) {
+      try { frame.contentWindow.postMessage(data, '*'); } catch (e) {}
+    }
+  }
+
   function clamp(value, min, max) {
     var n = parseFloat(value);
     return isFinite(n) ? Math.min(max, Math.max(min, n)) : min;
@@ -86,6 +106,8 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   // 自动翻页入口：音频播完与无音频页定时结束都走这里
   function advance() {
     if (!autoPlay) { stop(); return; }
+    // 练习页是最后一页：停留等待作答，不再自动翻页
+    if (quizIndex >= 0 && idx === quizIndex) { stop(); return; }
     play(idx + 1);
   }
 
@@ -94,6 +116,8 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     pageNum.textContent = (idx + 1) + ' / ' + pages.length;
     prevBtn.disabled = (idx === 0);
     nextBtn.disabled = (idx === pages.length - 1);
+    // 父页面据此把底部控制区切成「重新观看」
+    document.body.classList.toggle('quiz-mode', quizIndex >= 0 && idx === quizIndex);
   }
 
   function syncBtn() { startBtn.textContent = playing ? '暂停' : '播放'; }
@@ -111,17 +135,27 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   function play(i) {
     if (i < 0 || i >= pages.length) {
       stop();
-      // 自然播完最后一页：通知外部（课后练习据此弹出进入确认）
-      if (i >= pages.length && pages.length > 0) {
+      // 旧课件没有练习页时，自然播完最后一页仍通知外部（兼容旧片段）
+      if (i >= pages.length && pages.length > 0 && quizIndex < 0) {
         document.dispatchEvent(new CustomEvent('course:finished'));
       }
       return;
     }
+    var pageChanged = (idx !== i);
     idx = i;
     render();
+    // 切到流程图页时从第 1 步重新揭示，避免回到旧进度
+    if (pageChanged) postToActivePage({ type: 'RESET_DIAGRAM' });
     player.pause();
     clearTimeout(timer); timer = null;
     remaining = 0;
+    if (quizIndex >= 0 && i === quizIndex) {
+      // 练习页无旁白、不计时：保持画面等待作答
+      loadedInd = -1;
+      playing = false;
+      syncBtn();
+      return;
+    }
     var audio = pages[i].getAttribute('data-audio');
     if (audio) {
       player.src = audio;
@@ -152,6 +186,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   function toggle() {
     if (playing) { stop(); return; }
     if (!pages.length) return;
+    if (quizIndex >= 0 && idx === quizIndex) return;
     var audio = pages[idx].getAttribute('data-audio');
     if (audio) {
       if (loadedInd !== idx || player.ended) { play(idx); return; }
@@ -177,8 +212,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     clearTimeout(timer); timer = null;
     remaining = 0;
     loadedInd = -1;
+    var pageChanged = (idx !== next);
     idx = next;
     render();
+    if (pageChanged) postToActivePage({ type: 'RESET_DIAGRAM' });
     playing = false;
     syncBtn();
   }
@@ -191,8 +228,21 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     setAutoPlay: function (value) { autoPlay = !!value; },
     setRate: function (value) { rate = clamp(value || 1, 0.25, 4); applyAudioSettings(); },
     setVolume: function (value) { volume = clamp(value || 0, 0, 1); applyAudioSettings(); },
-    goTo: goTo
+    goTo: goTo,
+    // 流程图专用：推进到指定节点，或重置到第 1 步
+    revealNode: function (id) {
+      postToActivePage({ type: 'REVEAL_ELEMENT', target: '#node-' + String(id) });
+    },
+    resetDiagram: function () { postToActivePage({ type: 'RESET_DIAGRAM' }); }
   };
+
+  // 外部（父页面）也可直接向课件 postMessage 下发 widget 动作
+  window.addEventListener('message', function (e) {
+    if (!e.data || typeof e.data !== 'object') return;
+    if (e.data.type === 'REVEAL_ELEMENT' || e.data.type === 'RESET_DIAGRAM') {
+      postToActivePage(e.data);
+    }
+  });
 
   // 重新观看：从第一页重播（前端底部「重新观看」按钮派发该事件）
   document.addEventListener('course:rewatch', function () { play(0); });
@@ -216,13 +266,30 @@ def _audio_data_uri(path: str | Path) -> str:
     return "data:audio/mpeg;base64," + encoded
 
 
-def build_course_html(topic: str, pages: list[dict], audios: list[dict]) -> str:
+def build_quiz_page_frame(quiz_html: str) -> str:
+    """把练习页文档包成课件舞台里的最后一页 iframe；无练习内容时返回空串。"""
+    if not quiz_html or not quiz_html.strip():
+        return ""
+    srcdoc = escape(quiz_html, quote=True)
+    return (
+        '<iframe class="page quiz-page" data-quiz-page="1" data-ind="0" '
+        'data-duration="0" srcdoc="{}"></iframe>'.format(srcdoc)
+    )
+
+
+def build_course_html(
+    topic: str,
+    pages: list[dict],
+    audios: list[dict],
+    quiz_html: str = "",
+) -> str:
     """把页面与音频组装成一份可独立播放的课件 HTML。
 
     Args:
         topic: 课件主题，写入 <title>。
         pages: 页面列表，每项是 PageModule（含 ind / htmlpage）。
         audios: 音频列表，每项是 AudioModule（含 ind / audio_path / duration）。
+        quiz_html: 可选的课后练习页完整 HTML；作为课件最后一页追加。
 
     Returns:
         str: 完整课件 HTML 文档。缺音频的页由播放 JS 按 data-duration 兜底自动翻页。
@@ -233,28 +300,53 @@ def build_course_html(topic: str, pages: list[dict], audios: list[dict]) -> str:
     for index, page in enumerate(pages):
         ind = int(page.get("ind") or index + 1)
         audio = audio_by_ind.get(ind, {})
-        uri = _audio_data_uri(audio.get("audio_path") or "")
+        url = str(audio.get("audio_url") or "").strip()
         duration = float(audio.get("duration") or 0)
-        srcdoc = escape(str(page.get("htmlpage") or ""), quote=True)
+        if url:
+            # OSS 公共读直链：HTML 只存 URL，体积不再随音频增长
+            uri = escape(url, quote=True)
+        elif oss_enabled():
+            # OSS 已启用但该页上传失败：按无旁白处理，时长置 0 让播放器走 8 秒兜底翻页
+            uri = ""
+            duration = 0
+        else:
+            # OSS 未配置（本地开发）：保留旧的 base64 内嵌，课件仍可离线播放
+            uri = _audio_data_uri(audio.get("audio_path") or "")
+        page_html = str(page.get("htmlpage") or "")
+        page_kind = (
+            "diagram"
+            if str(page.get("pageKind") or "").strip().lower() == "diagram"
+            else ""
+        )
+        # 旧课件可能没有 pageKind，按 HTML 特征识别流程图并补注入点击详情兜底
+        if page_kind == "diagram" or (
+            'id="widget-config"' in page_html and "revealOrder" in page_html
+        ):
+            page_html = inject_diagram_enhance(page_html)
+        srcdoc = escape(page_html, quote=True)
         frames.append(
             '<iframe class="page" data-ind="{}" data-duration="{:.2f}" data-audio="{}" '
-            'srcdoc="{}"></iframe>'.format(ind, duration, uri, srcdoc)
+            'data-page-kind="{}" srcdoc="{}"></iframe>'.format(
+                ind, duration, uri, escape(page_kind, quote=True), srcdoc
+            )
         )
 
     return (
         _PAGE_TEMPLATE
         .replace("{{TITLE}}", escape(str(topic)))
         .replace("{{PAGES}}", "\n".join(frames))
+        .replace("{{QUIZ_PAGE}}", build_quiz_page_frame(quiz_html))
         .replace("{{EMPTY_MS}}", str(EMPTY_PAGE_MS))
     )
 
 
-def cleanup_audio_outputs() -> None:
-    """删除 outputs/audio 目录及其下所有中间音频（课件已内嵌 base64，不再需要）。
+def cleanup_audio_outputs(phone: str) -> None:
+    """删除当前用户的中间音频目录（音频已上传 OSS 或已内嵌，本地副本不再需要）。
 
+    只清理该用户自己的目录，避免 A 用户生成时删掉 B 用户正在用的音频。
     清理失败只记日志，不影响已生成的课件。
     """
-    audio_dir = OUTPUT_DIR / "audio"
+    audio_dir = user_audio_dir(phone)
     if not audio_dir.exists():
         return
     try:

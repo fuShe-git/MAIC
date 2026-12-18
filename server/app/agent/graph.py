@@ -75,6 +75,7 @@ def is_interrupted(state: dict) -> bool:
 async def run_classroom(
     user_issue: str,
     *,
+    phone: str,
     thread_id: Optional[str] = None,
     auto_confirm: bool = True,
     history: Optional[list] = None,
@@ -117,6 +118,7 @@ async def run_classroom(
         "videoUrl": "",
         "history": [dict(item) for item in (history or [])],
         "sessionId": (session_id or "").strip(),
+        "phone": str(phone or "").strip(),
         "intent": "new_lecture" if (outline_only or checked_topic) else "",
         "reviseInds": [],
         "courseId": "",
@@ -139,6 +141,7 @@ async def start_classroom(
     catalog_list: list,
     theme: Optional[dict] = None,
     *,
+    phone: str,
     session_id: str = "",
     history: Optional[list] = None,
 ) -> dict:
@@ -163,6 +166,7 @@ async def start_classroom(
         "videoUrl": "",
         "history": [dict(item) for item in (history or [])],
         "sessionId": (session_id or "").strip(),
+        "phone": str(phone or "").strip(),
         "intent": "new_lecture",
         "reviseInds": [],
         "courseId": "",

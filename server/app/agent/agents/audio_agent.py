@@ -9,7 +9,8 @@ import asyncio
 import logging
 from uuid import uuid4
 
-from app.agent.nodes import OUTPUT_DIR, _clean_script, _emit
+from app.agent.nodes import _clean_script, _emit
+from app.core.paths import user_audio_dir
 from app.tools.audioCreate import tts_save
 from app.tools.videoExport import estimate_duration, read_duration
 
@@ -40,7 +41,7 @@ async def audio_agent(state: dict) -> dict:
 
     total = len(todo)
     _emit("audio", "start", total=total, message="正在合成音频…")
-    audio_dir = OUTPUT_DIR / "audio"
+    audio_dir = user_audio_dir(str(state.get("phone") or ""))
     audio_dir.mkdir(parents=True, exist_ok=True)
 
     failures: list[dict] = []

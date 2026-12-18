@@ -27,6 +27,11 @@ class CatalogModule(TypedDict):
     title: list[str]    # 该页面内各知识点的标题
     context: list[str]  # 与 title 一一对应的口播讲稿（130~200 字，口语连贯）
     summary: str        # 本页简介（旧数据可能缺失，读取时用空串兜底）
+    # 页面变体：'diagram' 表示这一页要做成可逐步揭示的交互式流程图；
+    # 空串 / 缺失表示普通两栏页面。旧快照没有该键，读取一律用 .get('pageKind')。
+    pageKind: str
+    # 主管合并流程页时给出的完整流程标题（可选）
+    diagramTitle: str
 
 
 class ThemeTemplate(TypedDict):
@@ -40,7 +45,11 @@ class ThemeTemplate(TypedDict):
 
 
 class AudioModule(TypedDict):
-    """一个模块对应的音频数据，ind 与 CatalogModule.ind 对应。"""
+    """一个模块对应的音频数据，ind 与 CatalogModule.ind 对应。
+
+    运行时还会附加 audio_url / audio_key（OSS 直链与对象 key）；这两个键可选，
+    不在类型里声明，避免旧快照构造时缺键。audio_url 为空时按无旁白兜底。
+    """
 
     ind: int        # 序号，与 catalogList 中对应模块的 ind 一致
     context: str    # 清洗后的口播台词（多个知识点讲稿按顺序拼接）
@@ -54,6 +63,8 @@ class PageModule(TypedDict):
     ind: int       # 序号，与前面对应
     context: str   # 本部分大纲，即标题 + 口播讲稿
     htmlpage: str  # 本部分对应的页面，HTML 代码
+    # 与 CatalogModule.pageKind 对齐；组装课件时写入 iframe 的 data-page-kind
+    pageKind: str
 
 
 # ── reducer（合并器）─────────────────────────────────────────────────────────
@@ -149,6 +160,7 @@ class SimpleState(TypedDict, total=False):
     # ── v4 新增：标量字段（LastValue）──
     history: list[dict]      # 多轮会话历史 [{role, content}]（20 条裁剪）
     sessionId: str           # 会话 id，多轮与快照的键
+    phone: str               # 登录手机号，数据与产物目录的归属键
     intent: str              # new_lecture | continue | revise_page | quiz_only | chat
     reviseInds: list[int]    # revise_page 意图下要定向改写的模块 ind
     outlineHint: str         # 重生成大纲时用户对大纲的补充要求（如新增页面）
@@ -160,6 +172,7 @@ class SimpleState(TypedDict, total=False):
     threadId: str            # LangGraph thread_id（检查点/恢复执行的键）
     outputUnsafe: bool       # safety_output 判定课件文本违规
     dispatch: list[str]      # 主管本轮决策：要派发的子 agent 名（路由转 Send 用）
+    diagramDecided: bool     # 主管是否已判定过流程页（避免每轮重复判定）
     snapshot: dict           # 多轮/重试用的历史产物快照
     inputChecked: bool       # True 表示输入违规校验已由前置预检完成
     strictTopic: bool        # True 时意图分析不允许用用户输入兜底主题（预检专用）

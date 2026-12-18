@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import './tailwind.css'
 import App from './App.tsx'
+import AuthGate from './components/AuthGate'
+import AuthProvider from './context/AuthProvider'
 import I18nProvider from './i18n/I18nProvider'
 import ThemeProvider from './theme/ThemeProvider'
 
@@ -11,7 +13,11 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ThemeProvider>
       <I18nProvider>
-        <App />
+        <AuthProvider>
+          <AuthGate>
+            <App />
+          </AuthGate>
+        </AuthProvider>
       </I18nProvider>
     </ThemeProvider>
   </StrictMode>,

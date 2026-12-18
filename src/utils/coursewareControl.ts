@@ -11,6 +11,10 @@ interface CourseApi {
   setVolume?: (volume: number) => void
   /** 直接切到指定页（0 起）；旧课件没有该接口 */
   goTo?: (index: number) => void
+  /** 流程图：推进到指定节点（传节点 id，不带 #node- 前缀） */
+  revealNode?: (id: string) => void
+  /** 流程图：重置到第 1 步 */
+  resetDiagram?: () => void
 }
 
 type CourseWindow = Window & { __coursePlayer?: CourseApi }
@@ -104,6 +108,22 @@ export function goToCoursePage(frame: HTMLIFrameElement | null, index: number): 
   const api = getCourseApi(frame)
   if (!api?.goTo || !Number.isFinite(index)) return false
   api.goTo(Math.max(0, Math.trunc(index)))
+  return true
+}
+
+/** 推进当前页流程图到指定节点；旧课件没有该接口时返回 false */
+export function revealDiagramNode(frame: HTMLIFrameElement | null, id: string): boolean {
+  const api = getCourseApi(frame)
+  if (!api?.revealNode || !id) return false
+  api.revealNode(id)
+  return true
+}
+
+/** 重置当前页流程图到第 1 步；旧课件没有该接口时返回 false */
+export function resetDiagram(frame: HTMLIFrameElement | null): boolean {
+  const api = getCourseApi(frame)
+  if (!api?.resetDiagram) return false
+  api.resetDiagram()
   return true
 }
 

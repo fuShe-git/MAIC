@@ -92,7 +92,12 @@ async def page_agent(state: dict) -> dict:
             continue
         html = new_pages.get(ind) or (existing.get(ind) or {}).get("htmlpage") or ""
         page_list.append(
-            {"ind": ind, "context": _module_outline(module), "htmlpage": html}
+            {
+                "ind": ind,
+                "context": _module_outline(module),
+                "htmlpage": html,
+                "pageKind": module.get("pageKind", ""),
+            }
         )
 
     return {

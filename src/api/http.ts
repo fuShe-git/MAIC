@@ -3,9 +3,22 @@
  * 项目不引入第三方 SSE 依赖，POST + fetch 流式读取手写解析。
  */
 
+import { getToken, notifyAuthExpired } from '../utils/auth'
+
 export const API_BASE = '/api'
 
 export type SseSignal = AbortSignal | undefined
+
+/** 统一附加 Authorization：有登录态就带 Bearer token */
+function withAuth(headers: Record<string, string>): Record<string, string> {
+  const token = getToken()
+  return token ? { ...headers, Authorization: `Bearer ${token}` } : headers
+}
+
+/** 401 表示 token 失效：广播事件，由 AuthProvider 清理登录态并回到登录页 */
+function handleAuthStatus(status: number): void {
+  if (status === 401) notifyAuthExpired()
+}
 
 export interface SseOptions {
   method?: string
@@ -17,8 +30,9 @@ export interface SseOptions {
 
 /** 二进制下载请求：非 2xx 复用 JSON 错误解析，成功返回 Blob */
 export async function fetchBlob(url: string, signal?: SseSignal): Promise<Blob> {
-  const res = await fetch(url, { method: 'GET', signal })
+  const res = await fetch(url, { method: 'GET', headers: withAuth({}), signal })
   if (!res.ok) {
+    handleAuthStatus(res.status)
     let detail = `请求失败（${res.status}）`
     try {
       const data = await res.json()
@@ -35,12 +49,13 @@ export async function fetchBlob(url: string, signal?: SseSignal): Promise<Blob> 
 export async function fetchJson<T>(url: string, options: SseOptions = {}): Promise<T> {
   const res = await fetch(url, {
     method: options.method ?? 'GET',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withAuth({ 'Content-Type': 'application/json' }),
     body: options.body,
     signal: options.signal,
     keepalive: options.keepalive,
   })
   if (!res.ok) {
+    handleAuthStatus(res.status)
     let detail = `请求失败（${res.status}）`
     try {
       const data = await res.json()
@@ -64,11 +79,12 @@ export async function fetchSse<T>(
 ): Promise<void> {
   const res = await fetch(url, {
     method: options.method ?? 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    headers: withAuth({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
     body: options.body,
     signal: options.signal,
   })
   if (!res.ok || !res.body) {
+    handleAuthStatus(res.status)
     let detail = `请求失败（${res.status}）`
     try {
       const data = await res.json()
