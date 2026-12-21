@@ -370,22 +370,34 @@ async def _invoke_text(
     user_prompt: str,
     temperature: float = 0.3,
     language: Optional[str] = None,
+    json_mode: bool = False,
 ) -> str:
     """调用 agent.py 里的模型，返回纯文本（system + user 两段提示词）。
 
     temperature 通过 bind 逐次覆盖：分类、抽 JSON 这类任务用 0 保证稳定，
     生成文案/页面时留一点随机性。
     language 默认跟随本次请求的用户输入语言；内部检索等步骤可显式覆盖。
+    json_mode 开启 response_format=json_object，提升 JSON 输出成功率；
+    若当前模型不支持该参数，自动去掉后重试一次。
     """
     lang = language or get_output_lang()
     suffix = _LANGUAGE_RULES.get(lang, "")
-    llm = get_llm().bind(temperature=temperature)
-    result = await llm.ainvoke(
-        [
-            SystemMessage(content=system_prompt + suffix),
-            HumanMessage(content=user_prompt),
-        ]
-    )
+    messages = [
+        SystemMessage(content=system_prompt + suffix),
+        HumanMessage(content=user_prompt),
+    ]
+    bind_kwargs = {"temperature": temperature}
+    if json_mode:
+        bind_kwargs["response_format"] = {"type": "json_object"}
+
+    try:
+        result = await get_llm().bind(**bind_kwargs).ainvoke(messages)
+    except Exception as exc:
+        if not json_mode or "response_format" not in str(exc).lower():
+            raise
+        logger.warning("模型不支持 response_format，改用普通模式重试：%s", exc)
+        result = await get_llm().bind(temperature=temperature).ainvoke(messages)
+
     content = result.content
     if isinstance(content, str):
         return content.strip()
@@ -725,7 +737,7 @@ async def _write_module_scripts(
         f"{prev_hint}{next_hint}\n\n"
         "请为上面每一个知识点各写一条口播讲稿。"
     )
-    raw = await _invoke_text(MODULE_SCRIPT_PROMPT, user_prompt, temperature=0.5)
+    raw = await _invoke_text(MODULE_SCRIPT_PROMPT, user_prompt, temperature=0.5, json_mode=True)
     scripts = [_clean_script(text) for text in _as_str_list(_parse_json(raw).get("context"))]
     return [script for script in scripts if script]
 
@@ -779,7 +791,7 @@ async def _build_catalog(topic: str, docs: list[str], hint: str = "") -> list[Ca
         f"可参考的资料：\n{material}"
         f"{extra}"
     )
-    raw = await _invoke_text(OUTLINE_PLAN_PROMPT, user_prompt, temperature=0.4)
+    raw = await _invoke_text(OUTLINE_PLAN_PROMPT, user_prompt, temperature=0.4, json_mode=True)
     # 先按单页容量拆页，再按页补写讲稿：每页知识点不超过 3 条，页面不会挤成一团
     plan = await _split_oversized_modules(_normalize_plan(_parse_json(raw)))
     if plan and len(plan) < 6:  # 页数明显没给够时留痕，便于排查模型偷懒

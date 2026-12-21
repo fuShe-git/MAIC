@@ -16,6 +16,9 @@ from app.tools.videoExport import estimate_duration, read_duration
 
 logger = logging.getLogger(__name__)
 
+# edge-tts 对突发并发敏感，限制同时发起的 TTS 请求数
+MAX_CONCURRENT_TTS = 10
+
 
 async def audio_agent(state: dict) -> dict:
     """把每个模块的口播讲稿清洗后合成 TTS 音频，并读回时长。"""
@@ -46,6 +49,7 @@ async def audio_agent(state: dict) -> dict:
 
     failures: list[dict] = []
     audio_done = 0
+    tts_sem = asyncio.Semaphore(MAX_CONCURRENT_TTS)
 
     async def _synthesize(module: dict) -> tuple[int, dict]:
         nonlocal audio_done
@@ -57,7 +61,8 @@ async def audio_agent(state: dict) -> dict:
         if script:
             target = audio_dir / f"{uuid4().hex}.mp3"
             try:
-                await tts_save(script, target)
+                async with tts_sem:
+                    await tts_save(script, target)
                 audio_path = str(target)
                 try:
                     duration = read_duration(target)

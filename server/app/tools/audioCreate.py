@@ -4,6 +4,7 @@ edge-tts 是微软 Edge「在线朗读」服务的 Python 客户端，需要联�
 本模块只做一次性合成：入参是清洗后的纯文本，出参是落盘路径。
 """
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -11,6 +12,10 @@ logger = logging.getLogger(__name__)
 
 # 晓晓：微软中文旗舰音色，长期在线；不要用偏门音色，微软会随时下架导致 NoAudioReceived
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
+
+# 单次合成失败后再试 1 次；重试前短暂等待，避开服务端瞬时限流
+TTS_ATTEMPTS = 2
+TTS_RETRY_DELAY = 0.5
 
 
 async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) -> Path:
@@ -41,19 +46,32 @@ async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) 
     target.parent.mkdir(parents=True, exist_ok=True)
 
     preview = cleaned[:80] + ("…" if len(cleaned) > 80 else "")
-    try:
-        # 使用edge_tts生成音频
-        communicate = edge_tts.Communicate(cleaned, voice, rate="+0%")
-        # 将音频保存在指定位置
-        await communicate.save(str(target))
-    except Exception as exc:
-        hint = ""
-        if "No audio was received" in str(exc):
-            hint = "（常见原因：该音色已被微软下架，请换 zh-CN-XiaoxiaoNeural 等在线音色）"
-        raise RuntimeError(f"TTS 合成失败（{preview}）：{exc}{hint}") from exc
+    last_exc: Exception = RuntimeError("未知错误")
 
-    if not target.is_file() or target.stat().st_size == 0:
-        raise RuntimeError(f"TTS 未产出音频文件（{preview}）")
+    for attempt in range(1, TTS_ATTEMPTS + 1):
+        try:
+            # 使用edge_tts生成音频
+            communicate = edge_tts.Communicate(cleaned, voice, rate="+0%")
+            # 将音频保存在指定位置
+            await communicate.save(str(target))
+            if not target.is_file() or target.stat().st_size == 0:
+                raise RuntimeError(f"TTS 未产出音频文件（{preview}）")
 
-    logger.info("TTS 合成完成：%s（%.1f KB）", target.name, target.stat().st_size / 1024)
-    return target
+            logger.info("TTS 合成完成：%s（%.1f KB）", target.name, target.stat().st_size / 1024)
+            return target
+        except Exception as exc:
+            last_exc = exc
+            # 失败可能留下空/半截文件，清掉后再重试，避免误用
+            try:
+                if target.exists():
+                    target.unlink()
+            except OSError:
+                pass
+            if attempt < TTS_ATTEMPTS:
+                logger.warning("TTS 合成失败，准备第 %s 次重试（%s）：%s", attempt, preview, exc)
+                await asyncio.sleep(TTS_RETRY_DELAY)
+
+    hint = ""
+    if "No audio was received" in str(last_exc):
+        hint = "（常见原因：该音色已被微软下架，请换 zh-CN-XiaoxiaoNeural 等在线音色）"
+    raise RuntimeError(f"TTS 合成失败（{preview}）：{last_exc}{hint}") from last_exc
