@@ -95,7 +95,7 @@ export default function PrepareWorkspace({
 }: PrepareWorkspaceProps) {
   const { t } = useI18n()
 
-  /** 切到主题选择时同步提交当前大纲（替代原“下一步”按钮） */
+  /** 切到主题选择时同步提交当前大纲（步骤导航与“下一步”共用） */
   const switchStep = (step: 'outline' | 'theme') => {
     if (step === 'theme') onOutlineConfirmed(outlineDraft)
     onStepChange(step)
@@ -217,6 +217,7 @@ export default function PrepareWorkspace({
               errorMessage={outlineError}
               onRegenerateOutline={onRegenerateOutline}
               onDraftChange={onOutlineDraftChange}
+              onNext={() => switchStep('theme')}
             />
           ) : activeStep === 'theme' ? (
             <ThemeSelectPanel
@@ -228,6 +229,7 @@ export default function PrepareWorkspace({
               startDisabledReason={startDisabledReason}
               onSelect={onSelectTheme}
               onRegenerateTheme={onRegenerateTheme}
+              onPrev={() => switchStep('outline')}
               onStart={onStartGeneration}
             />
           ) : (
