@@ -16,6 +16,8 @@ edge-tts>=6.1
 mutagen>=1.47
 # pip 自带 FFmpeg 静态二进制，找不到系统 ffmpeg 时兜底
 imageio-ffmpeg>=0.4
+# HTML 截图渲染（封面/PPTX/评审；镜像内还需 playwright install chromium）
+playwright>=1.44,<2.0
 # 课件导出 PPTX
 python-pptx>=1.0
 # 业务数据库（MySQL 5.7 / 8.0+）驱动，纯 Python 实现，免编译

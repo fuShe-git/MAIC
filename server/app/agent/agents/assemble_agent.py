@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from app.agent.nodes import _emit, localized
 from app.agent.sessions import get_snapshot, save_snapshot, update_snapshot
+from app.core.config import get_settings
 from app.core.paths import user_videos_dir
 from app.storage import course_db
 from app.tools.audioOss import attach_audio_urls, oss_enabled, upload_cover_bytes
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 # 封面与大纲缩略图保持同一 16:9 视口；失败时重试 2 次后静默降级
 _COVER_VIEWPORT = (1280, 720)
-_COVER_TIMEOUT = 25.0
+_COVER_TIMEOUT = get_settings().html_check_cover_timeout
 _COVER_ATTEMPTS = 3
 _COVER_RETRY_DELAY = 0.5
 _SCRIPT_RE = re.compile(r"<script\b[\s\S]*?</script>", re.IGNORECASE)

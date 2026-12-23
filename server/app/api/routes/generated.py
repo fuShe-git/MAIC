@@ -25,6 +25,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
+from app.core.config import get_settings
 from app.core.paths import user_audio_dir, user_videos_dir
 from app.core.security import get_asset_phone, get_current_phone
 from app.storage import course_db, folder_db, task_db
@@ -40,7 +41,7 @@ asset_router = APIRouter(prefix="/generated", tags=["generated"])
 
 # 与课件画布一致的 16:9 视口，截出来的首屏正好适合做卡片封面
 _COVER_VIEWPORT = (1280, 720)
-_COVER_TIMEOUT = 25.0
+_COVER_TIMEOUT = get_settings().html_check_cover_timeout
 # 无头浏览器启动开销大：同一时刻只渲染一张封面，其余请求排队等缓存
 _cover_lock = asyncio.Lock()
 # PPT 导出要逐页渲染，开销更大：同一时刻只导出一份，避免并发渲染打满资源
