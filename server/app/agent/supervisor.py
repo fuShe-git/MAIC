@@ -60,8 +60,8 @@ SUPERVISOR_PROMPT = """你是 MAIC 多智能体课堂的主管，负责决定下
 示例：{{"next": ["page_agent", "audio_agent"]}}"""
 
 # 流程页判定：由主管统一决定，大纲阶段不再自行打标，避免几乎每页都被标成流程图。
-# 判定为「需要」时，主管给出合并后的完整节点列表，让一张图承载整条流程，
-# 而不是把同一条流程拆成多页、每页都残缺。
+# 判定为「需要」时，主管给出完整流程节点列表，作为额外的一页插入整体大纲，
+# 整体大纲的每个模块仍各自生成一页，不删除、不合并任何原页。
 DIAGRAM_DECISION_PROMPT = """你是 MAIC 多智能体课堂的主管，负责判断这套课件是否真的需要一张「交互式流程图」。
 
 判断标准（必须全部满足，缺一不可）：
@@ -71,11 +71,14 @@ DIAGRAM_DECISION_PROMPT = """你是 MAIC 多智能体课堂的主管，负责判
 
 以下情况一律判定为「不需要」：
 - 只是并列罗列概念、分类、特点、性质，没有先后顺序；
+- 历史分期、时间线、朝代更替、事件年表等按时间排列的知识点，即使有先后，也只是并列讲述，并非有依赖与状态流转的流程；
 - 只是讲解一个定义、公式、原理、背景；
 - 节点少于 3 个，或者只是简单的操作清单，没有分支或状态变化；
 - 课程里虽然出现「流程」二字，但内容其实是可并列的知识点。
 
-整套课件最多只允许一张流程图。如果需要，把原本分散在多个模块里的同一条流程合并成一个完整节点列表，不要拆成多页、不要遗漏关键节点。
+拿不准时一律判定为 needDiagram=false；宁可少出一张流程图，也不要把普通课件误判成流程。
+
+整套课件最多只允许一张流程图。流程图是额外的独立一页，不会删除或合并整体大纲的原有页面。如果需要，把这条流程提炼成一个完整的节点列表，按先后顺序排列，不要遗漏关键节点。
 
 当前课件大纲（模块序号 | 简介 | 知识点）：
 {catalog}
@@ -83,7 +86,7 @@ DIAGRAM_DECISION_PROMPT = """你是 MAIC 多智能体课堂的主管，负责判
 输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
 不需要时：{{"needDiagram": false}}
 需要时：{{"needDiagram": true, "mergeInds": [模块序号列表], "title": "完整流程标题（8字内）", "summary": "一句话说明这条流程（25~45字）", "nodes": [{{"label": "节点标题（8字内）", "detail": "该节点的角色/动作/输出，用换行分隔成2~4行"}}]}}
-mergeInds 列出要合并成这张图的模块序号（通常是同讲一条流程的相邻模块，至少 1 个）；nodes 必须覆盖整条流程的全部关键节点（至少 3 个），按先后顺序排列；不要用课程里已有的模块标题原样堆砌，要提炼成流程节点。
+mergeInds 仅用于定位这张流程图插在原大纲的哪个位置（列出与这条流程最相关的原模块序号，至少 1 个），不会删除这些原页；nodes 必须覆盖整条流程的全部关键节点（至少 3 个），按先后顺序排列；不要用课程里已有的模块标题原样堆砌，要提炼成流程节点。
 {hint}"""
 
 
@@ -177,19 +180,25 @@ def _state_summary(state: dict) -> str:
 
 
 async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool]:
-    """主管判定流程页：严格触发；需要时把同一条流程合并成完整的一页。
+    """主管判定流程页：严格触发；需要时按流程图大纲额外新增一张流程图页。
 
-    返回 (新大纲, 是否判定为流程图)。任何异常都按「不需要流程图」兜底，
-    保证普通课件不受影响；大模型漏标/多标也由这里统一纠正。
+    整体大纲的每个模块各自照常生成一页，流程图页只作为额外一页插入，不删除、
+    不合并任何原有页。返回 (新大纲, 是否含流程图页)。任何异常都按「不需要流程图」
+    兜底，保证普通课件不受影响；大模型漏标/多标也由这里统一纠正。
     """
-    modules = [m for m in (catalog or []) if isinstance(m, dict)]
+    modules = [dict(m) for m in (catalog or []) if isinstance(m, dict)]
     if not modules:
         return catalog or [], False
 
-    # 用户已在确认页手动指定流程图时，尊重选择，但仍由主管合并成完整一页
+    # 用户已在确认页手动把某页标为「流程图」：该页自身即流程图页，
+    # 不再额外新增，也不合并其他页，直接返回原大纲并跳过主管自动判定。
     user_marked = any(
         str(m.get("pageKind") or "").strip().lower() == "diagram" for m in modules
     )
+    if user_marked:
+        logger.info("用户已手动指定流程图页，跳过主管自动判定与新增")
+        return modules, True
+
     lines = []
     for module in modules:
         titles = "、".join(
@@ -198,11 +207,7 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
         lines.append(
             f"{module.get('ind')} | {str(module.get('summary') or '').strip()} | 知识点：{titles}"
         )
-    hint = (
-        "注意：用户已在确认页手动指定了流程图，请判定为 needDiagram=true 并给出完整节点。"
-        if user_marked
-        else "若没有满足全部条件的流程，请直接输出 needDiagram=false。"
-    )
+    hint = "若没有满足全部条件的流程，请直接输出 needDiagram=false。"
     try:
         prompt = DIAGRAM_DECISION_PROMPT.format(
             catalog="\n".join(lines) or "（无大纲）", hint=hint
@@ -218,10 +223,9 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
         data = {}
 
     def _clear_marks() -> None:
-        # 用户手动指定的流程图必须保留，只清模型自动打的标记
-        if not user_marked:
-            for module in modules:
-                module["pageKind"] = ""
+        # 只清模型自动打的标记（modules 已是浅拷贝，不污染 state 里的对象）
+        for module in modules:
+            module["pageKind"] = ""
 
     if not isinstance(data, dict) or data.get("needDiagram") is not True:
         _clear_marks()
@@ -250,17 +254,15 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
         _clear_marks()
         return modules, False
 
+    # mergeInds 仅用于定位这张流程图对应的原大纲页范围（不删除原页）：
+    # 取最早匹配位置插入，无有效位置时追加到末尾。
     merge_inds = {
         int(ind) for ind in (data.get("mergeInds") or []) if str(ind).lstrip("-").isdigit()
     }
-    merged = [m for m in modules if int(m.get("ind") or 0) not in merge_inds]
-    insert_at = 0
-    if merge_inds:
-        positions = [
-            i for i, m in enumerate(modules) if int(m.get("ind") or 0) in merge_inds
-        ]
-        if positions:
-            insert_at = min(positions)
+    positions = [
+        i for i, m in enumerate(modules) if int(m.get("ind") or 0) in merge_inds
+    ]
+    insert_at = min(positions) if positions else len(modules)
 
     diagram_module = {
         "ind": 0,  # 下方统一重排
@@ -270,16 +272,26 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
         or f"用一张流程图串起{str(data.get('title') or topic).strip()}的完整步骤与状态变化。",
         "pageKind": "diagram",
         "diagramTitle": str(data.get("title") or "").strip()[:30],
+        # 流程图页不参与页面主题相关性过滤，避免被误跳过
+        "topicRelevant": True,
     }
-    merged.insert(insert_at, diagram_module)
-    for ind, module in enumerate(merged, 1):
+    decided = list(modules)
+    decided.insert(insert_at, diagram_module)
+    for ind, module in enumerate(decided, 1):
         module["ind"] = ind
+    logger.info(
+        "主管新增流程图页：原大纲 %s 页 → %s 页，插入位置第 %s 页，节点 %s 个",
+        len(modules),
+        len(decided),
+        insert_at + 1,
+        len(clean_nodes),
+    )
     _emit(
         "outline",
         "progress",
-        message=f"主管判定需要流程图，已合并 {len(clean_nodes)} 个节点为完整流程页",
+        message=f"主管判定需要流程图，已新增流程图页（{len(clean_nodes)} 个节点）",
     )
-    return merged, True
+    return decided, True
 
 
 async def _llm_choose(state: dict, candidates: list[str]) -> list[str]:
@@ -376,7 +388,7 @@ async def supervisor_node(state: dict) -> dict:
             enriched = await _ensure_new_module_content(topic_text, edited)
             # 用户编辑后内容可能塞得过多；下游已级联清空，可安全拆页并重编号
             split = await _split_oversized_modules(enriched or edited)
-            # 流程页必须整页保留，由主管统一判定并合并成完整一页
+            # 流程页由主管统一判定并作为额外一页插入，整体大纲的原有页不删不并
             decided, _ = await _decide_diagram_catalog(topic_text, split)
             updates["catalogList"] = decided
             updates["diagramDecided"] = True
@@ -473,7 +485,7 @@ async def supervisor_node(state: dict) -> dict:
     if not (done.get("pages") or (state.get("pageList") or [])):
         split = await _split_oversized_modules(catalog)
         if not state.get("diagramDecided"):
-            # 主管统一判定：只有确实存在完整流程才生成流程图，且合并为一页
+            # 主管统一判定：只有确实存在完整流程才额外新增一页流程图，整体大纲页不删不并
             decided, _ = await _decide_diagram_catalog(topic_text, split)
             updates["catalogList"] = decided
             updates["diagramDecided"] = True

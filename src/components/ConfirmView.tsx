@@ -19,6 +19,8 @@ export interface OutlinePanelProps {
   onDraftChange?: (catalogList: OutlineModule[]) => void
   /** 按当前编辑的大纲（含新增页面）重新生成大纲 */
   onRegenerateOutline: (payload: OutlineEditPayload) => void
+  /** 确认当前大纲并进入主题选择 */
+  onNext: () => void
 }
 
 function cloneModules(catalogList: OutlineModule[]): OutlineModule[] {
@@ -49,6 +51,7 @@ export default function ConfirmView({
   status,
   errorMessage,
   onDraftChange,
+  onNext,
   // onRegenerateOutline, // 重新生成大纲按钮已暂时注释，接口保留备用
 }: OutlinePanelProps) {
   const { t } = useI18n()
@@ -268,6 +271,14 @@ export default function ConfirmView({
               重新生成大纲
             </button>
             */}
+            <button
+              type="button"
+              className="cursor-pointer rounded-xl bg-gradient-to-r from-[#5B45E0] to-[#8B7BFF] px-4 py-2 text-[13px] font-semibold text-white shadow-[0_10px_24px_-12px_rgba(91,69,224,0.9)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={onNext}
+              disabled={modules.length === 0}
+            >
+              {t('confirm.next')}
+            </button>
           </div>
         </div>
       ) : null}

@@ -15,6 +15,7 @@ interface ThemeSelectPanelProps {
   startDisabledReason: string
   onSelect: (themeId: string) => void
   onRegenerateTheme: (feedback: string) => void
+  onPrev: () => void
   onStart: () => void
 }
 
@@ -28,6 +29,7 @@ export default function ThemeSelectPanel({
   startDisabledReason,
   onSelect,
   onRegenerateTheme,
+  onPrev,
   onStart,
 }: ThemeSelectPanelProps) {
   const { t } = useI18n()
@@ -220,7 +222,7 @@ export default function ThemeSelectPanel({
             />
           </label>
 
-          <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               className="cursor-pointer rounded-xl border border-[#DAD4FF] bg-[#F5F2FF] px-3 py-2 text-[13px] font-medium text-[#5B45E0] transition hover:bg-[#EBE5FF] disabled:cursor-not-allowed disabled:opacity-50"
@@ -232,20 +234,29 @@ export default function ThemeSelectPanel({
             >
               {t('themeSelect.regenerate')}
             </button>
-            {/* 用外层 span 承载 title，保证按钮禁用时也能看到 hover 提示 */}
-            <span
-              className="inline-flex"
-              title={canStart ? t('prepare.readyToGenerate') : startDisabledReason}
-            >
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                className="cursor-pointer rounded-xl bg-gradient-to-r from-[#5B45E0] to-[#8B7BFF] px-4 py-2 text-[13px] font-semibold text-white shadow-[0_10px_24px_-12px_rgba(91,69,224,0.9)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-                onClick={onStart}
-                disabled={!canStart}
+                className="cursor-pointer rounded-xl border-2 border-white bg-[#8A8A8A] px-3 py-2 text-[13px] font-semibold text-white transition hover:bg-[#9C9C9C]"
+                onClick={onPrev}
               >
-                {t('themeSelect.start')}
+                {t('themeSelect.prev')}
               </button>
-            </span>
+              {/* 用外层 span 承载 title，保证按钮禁用时也能看到 hover 提示 */}
+              <span
+                className="inline-flex"
+                title={canStart ? t('prepare.readyToGenerate') : startDisabledReason}
+              >
+                <button
+                  type="button"
+                  className="cursor-pointer rounded-xl bg-gradient-to-r from-[#5B45E0] to-[#8B7BFF] px-4 py-2 text-[13px] font-semibold text-white shadow-[0_10px_24px_-12px_rgba(91,69,224,0.9)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={onStart}
+                  disabled={!canStart}
+                >
+                  {t('themeSelect.start')}
+                </button>
+              </span>
+            </div>
           </div>
           {!canStart ? (
             <p className="mb-0 mt-2 text-[11px] text-[var(--text-faint)]">{startDisabledReason}</p>

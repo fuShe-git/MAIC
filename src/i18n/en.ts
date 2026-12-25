@@ -268,6 +268,7 @@ export const en: Record<MessageKey, string> = {
   'confirm.pageSummary': 'Page summary',
   'confirm.pageSummaryPlaceholder': 'e.g. Start with what Planck’s constant is, then explain the problem it solves',
   'confirm.addCustom': '+ Add custom outline',
+  'confirm.next': 'Next',
 
   'themeSelect.desc': 'Choose a courseware style you like, and provide feedback to adjust it.',
   'themeSelect.generatingTitle': 'Generating courseware themes',
@@ -284,6 +285,7 @@ export const en: Record<MessageKey, string> = {
   'themeSelect.feedback': 'Revision notes',
   'themeSelect.feedbackPlaceholder': 'e.g. Make theme 2 deep blue and tech-inspired, with tighter cards',
   'themeSelect.regenerate': 'Regenerate themes',
+  'themeSelect.prev': 'Previous',
   'themeSelect.start': 'Start generating courseware',
 
   'generate.hint': 'You can stop generation at any time and return to the previous step to make adjustments.',

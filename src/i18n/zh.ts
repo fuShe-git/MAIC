@@ -265,6 +265,7 @@ export const zh = {
   'confirm.pageSummary': '页面简介',
   'confirm.pageSummaryPlaceholder': '例如：先认识普朗克常量是什么，再交待它想要解决的整体问题',
   'confirm.addCustom': '+ 补充自定义大纲',
+  'confirm.next': '下一步',
 
   'themeSelect.desc': '选择心仪的课件风格，可提供修改意见调整风格',
   'themeSelect.generatingTitle': '正在生成课件主题',
@@ -281,6 +282,7 @@ export const zh = {
   'themeSelect.feedback': '修改意见',
   'themeSelect.feedbackPlaceholder': '例如：第 2 个主题改成深蓝科技感，卡片更紧凑',
   'themeSelect.regenerate': '重新生成主题',
+  'themeSelect.prev': '上一步',
   'themeSelect.start': '开始生成课件',
 
   'generate.hint': '生成过程中可以随时停止，停止后会回到上一步，方便继续调整。',

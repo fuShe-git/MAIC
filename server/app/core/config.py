@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     # OSS 内课件封面目录前缀
     oss_cover_prefix: str = "covers"
 
+    # 课件封面/按需封面截图超时（秒）；无头浏览器冷启动较慢，默认 30 秒
+    html_check_cover_timeout: float = 30.0
+
     @property
     def oss_enabled(self) -> bool:
         """OSS 配置是否齐全；缺任一必需项时不启用，由组装层回退 base64。"""

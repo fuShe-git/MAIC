@@ -345,6 +345,7 @@ function App() {
             ? {
                 ...prev,
                 courseHtml: event.courseHtml ?? prev.courseHtml,
+                pageList: event.pageList ?? prev.pageList,
                 partial: event.partial ?? prev.partial ?? false,
                 failedPages: event.failedPages ?? prev.failedPages ?? [],
               }
@@ -876,6 +877,11 @@ function App() {
   function handleRetryFailed() {
     if (busy) return
     const theme = themes.find((item) => item.id === selectedThemeId)
+    const failedPages = lecture?.failedPages ?? []
+    const inds = Array.from(
+      new Set(failedPages.map((row) => row.ind).filter((ind) => Number.isInteger(ind))),
+    ).sort((a, b) => a - b)
+    console.info('[重试失败页] 页码:', inds, '失败文本:', failedPages)
     const controller = new AbortController()
     const runId = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
     abortRef.current = controller
@@ -884,7 +890,7 @@ function App() {
     settledRef.current = false
     setWait((prev) => ({ ...prev, status: 'retrying', step: 'retry', message: '正在重试失败的页面…' }))
 
-    retryFailedPages({ sessionId, runId, modelId, theme }, handleEvent, controller.signal)
+    retryFailedPages({ sessionId, runId, modelId, theme, inds }, handleEvent, controller.signal)
       .catch((err: unknown) => {
         if (controller.signal.aborted) return
         setWait((prev) => ({

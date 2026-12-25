@@ -60,6 +60,8 @@ export interface ProgressEvent {
   ind?: number
   /** done/retry：组装后的课件 HTML 落盘路径 */
   courseHtml?: string
+  /** retry：刷新后的逐页 HTML 与讲解正文 */
+  pageList?: PageItem[]
   /** done：导出的 MP4 落盘路径 */
   videoUrl?: string
   /** done/retry：True 表示有失败页的降级交付 */
