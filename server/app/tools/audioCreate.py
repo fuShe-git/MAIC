@@ -31,7 +31,8 @@ async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) 
 
     Raises:
         ValueError: 讲稿为空。
-        RuntimeError: 缺少 edge-tts，或合成/落盘失败。异常信息带原文前 80 字方便定位。
+        RuntimeError: 缺少 edge-tts，或合成/落盘失败。合成失败时抛出友好提示，
+            原文前 80 字与底层异常写入日志方便定位。
     """
     cleaned = (text or "").strip()
     if not cleaned:
@@ -74,4 +75,5 @@ async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) 
     hint = ""
     if "No audio was received" in str(last_exc):
         hint = "（常见原因：该音色已被微软下架，请换 zh-CN-XiaoxiaoNeural 等在线音色）"
-    raise RuntimeError(f"TTS 合成失败（{preview}）：{last_exc}{hint}") from last_exc
+    logger.warning("TTS 合成失败（%s）：%s%s", preview, last_exc, hint)
+    raise RuntimeError("TTS 合成失败：网络波动或edge-tts服务器波动导致失败，请稍后重试") from last_exc

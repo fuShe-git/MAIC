@@ -1148,7 +1148,12 @@ async def _retry_failed_pages(
         targets = sorted({int(ind) for ind in inds if str(ind).strip().lstrip("-").isdigit()})
     else:
         targets = sorted({int(row.get("ind")) for row in failed_rows if row.get("ind") is not None})
+    logger.info(
+        "点击重试失败页：session=%s，请求页码=%s，目标页码=%s，失败清单=%s",
+        session_id, inds, targets, failed_rows,
+    )
     if not targets:
+        logger.warning("没有需要重试的页面：session=%s", session_id)
         _emit("retry", "done", message="没有需要重试的页面")
         return
 
@@ -1164,6 +1169,22 @@ async def _retry_failed_pages(
         module = next(
             (m for m in catalog if isinstance(m, dict) and int(m.get("ind") or 0) == ind),
             None,
+        )
+        fail_row = next(
+            (row for row in failed_rows if str(row.get("ind")) == str(ind)),
+            {},
+        )
+        page_text = ""
+        if isinstance(module, dict) and "title" in module and "context" in module:
+            try:
+                page_text = _module_outline(module)
+            except Exception:
+                page_text = str(module.get("context") or "")
+        logger.info(
+            "重试第 %s 页：失败原因=%s，页面文本=%s",
+            ind,
+            str(fail_row.get("error") or ""),
+            page_text,
         )
         if module is None:
             still_failed.append({"ind": ind, "stage": "pages", "error": "大纲里没有这个模块"})
@@ -1336,6 +1357,7 @@ async def _retry_failed_pages(
         "retry",
         "done",
         courseHtml=artifact_url(course_html_path, "html"),
+        pageList=new_pages,
         failedPages=remaining,
         partial=bool(remaining),
         message="重试完成" if not remaining else "重试完成，仍有页面失败",

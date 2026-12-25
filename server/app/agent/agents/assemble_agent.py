@@ -444,6 +444,7 @@ async def assemble_agent(state: dict) -> dict:
             "selectedTheme": theme,
             "courseId": uid,
             "courseHtml": str(course_path),
+            "failedPages": failed,
             "coverUrl": cover_url,
             "coverKey": cover_key,
         },
