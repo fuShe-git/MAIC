@@ -17,7 +17,7 @@ from app.tools.videoExport import estimate_duration, read_duration
 logger = logging.getLogger(__name__)
 
 # edge-tts 对突发并发敏感，限制同时发起的 TTS 请求数
-MAX_CONCURRENT_TTS = 10
+MAX_CONCURRENT_TTS = 5
 
 
 async def audio_agent(state: dict) -> dict:
