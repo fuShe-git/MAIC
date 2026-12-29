@@ -1,6 +1,6 @@
 """音频合成子 agent（迁自旧 audio_node）。
 
-台词直接复用大纲里的 context（本就是可朗读的口播讲稿），不调模型二次生成；
+台词复用大纲里的口播讲稿（流程页用 narration，普通页用 context），不调模型二次生成；
 每页按知识点 / 结构图步骤拆成多段分别合成 TTS，结果写入 audioList[].segments，
 同时保留页级 context/audio_path/duration 兼容字段。
 各模块并发合成、模块内各段也并发合成，单页 TTS 失败上报失败清单
@@ -28,11 +28,11 @@ MAX_CONCURRENT_TTS = 5
 def split_module_segments(module: dict) -> list[str]:
     """把一个模块的口播讲稿按知识点/结构图步骤拆成清洗后的段列表。
 
-    `catalogList[i].context` 是与 `title[]` 一一对应的数组：普通页每项是一个
-    知识点的口播稿，流程图页每项是一个节点的 detail（即该步的介绍词），
-    天然就是分段单元，无需再调模型改写。
+    普通页的 `context[]` 是与 `title[]` 一一对应的知识点口播稿；流程图页另写有
+    与节点一一对应的 `narration[]`（`context[]` 留作流程图页面文案），天然就是
+    分段单元，无需再调模型改写。
     """
-    raw = module.get("context") or []
+    raw = module.get("narration") or module.get("context") or []
     if isinstance(raw, str):
         raw = [line for line in raw.splitlines() if line.strip()]
     segments = []
