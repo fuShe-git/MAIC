@@ -48,30 +48,54 @@
   display: none;
 }
 
-/* 顶部标签栏：只有「对话」，右侧为清空与折叠 */
+/* 顶部标签栏：「笔记 / 对话」并列，右侧为清空（仅对话）与折叠 */
 
 .dp-tabbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   height: 44px;
-  padding: 0 10px 0 14px;
+  padding: 0 10px 0 8px;
   flex: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   background: #0d1018;
+}
+
+.dp-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
 }
 
 .dp-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   height: 100%;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
   color: #9b9bb0;
+  font: inherit;
   font-size: 13px;
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+
+.dp-tab svg {
+  width: 15px;
+  height: 15px;
+}
+
+.dp-tab:hover {
+  color: #d8d6e8;
 }
 
 .dp-tab.is-active {
   color: #fff;
+  font-weight: 500;
 }
 
 .dp-tab.is-active::after {
@@ -537,6 +561,7 @@ html[data-theme='light'] .dp-tab {
   color: var(--text-dim);
 }
 
+html[data-theme='light'] .dp-tab:hover,
 html[data-theme='light'] .dp-tab.is-active {
   color: var(--text);
 }

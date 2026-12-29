@@ -4,7 +4,8 @@
 把第一页 PNG 上传到独立目录，历史列表直接渲染公网 URL，不再按需截图。
 
 设计约定：
-- 音频 key 固定为 `{OSS_AUDIO_PREFIX}/{course_id}/{ind}.mp3`，封面 key 为
+- 音频 key 为 `{OSS_AUDIO_PREFIX}/{course_id}/{ind}.mp3`（整页旧格式）或
+  `{OSS_AUDIO_PREFIX}/{course_id}/{ind}/{seg}.mp3`（分段新格式），封面 key 为
   `{OSS_COVER_PREFIX}/{course_id}/cover.png`。课件 id 是 32 位随机 hex、全局唯一，
   因此删除课件时按前缀清理不会误删别的课件，也不在 key 里暴露手机号；
 - Bucket 为公共读：上传后直接拼公网 URL，浏览器无需签名即可播放/展示；
@@ -67,13 +68,19 @@ def cover_key(course_id: str) -> str:
     return f"{_cover_prefix()}/{str(course_id or '').strip()}/cover.png"
 
 
-def audio_key(course_id: str, ind: int | str) -> str:
-    """单页音频的对象 key：{prefix}/{course_id}/{ind}.mp3。"""
+def audio_key(course_id: str, ind: int | str, seg: Optional[int] = None) -> str:
+    """音频对象 key：整页为 `{prefix}/{course_id}/{ind}.mp3`，分段为 `{ind}/{seg}.mp3`。"""
     try:
         page_no = int(ind)
     except (TypeError, ValueError):
         page_no = 0
-    return f"{_course_prefix(course_id)}{page_no}.mp3"
+    if seg is None:
+        return f"{_course_prefix(course_id)}{page_no}.mp3"
+    try:
+        seg_no = int(seg)
+    except (TypeError, ValueError):
+        seg_no = 0
+    return f"{_course_prefix(course_id)}{page_no}/{seg_no}.mp3"
 
 
 def audio_url(key: str) -> str:
@@ -106,8 +113,10 @@ def _get_bucket():
     return _bucket_cache
 
 
-def upload_audio_file(local_path: str | Path, course_id: str, ind: int | str) -> tuple[str, str]:
-    """上传单页音频，返回 (公网 URL, 对象 key)；失败返回 ("", "")。
+def upload_audio_file(
+    local_path: str | Path, course_id: str, ind: int | str, seg: Optional[int] = None
+) -> tuple[str, str]:
+    """上传单页或单段音频，返回 (公网 URL, 对象 key)；失败返回 ("", "")。
 
     失败自动重试 2 次；文件不存在或 OSS 未启用时直接返回空。
     """
@@ -118,7 +127,7 @@ def upload_audio_file(local_path: str | Path, course_id: str, ind: int | str) ->
     if not source.is_file():
         return "", ""
 
-    key = audio_key(course_id, ind)
+    key = audio_key(course_id, ind, seg)
     for attempt in range(1, _UPLOAD_ATTEMPTS + 1):
         try:
             bucket = _get_bucket()
@@ -163,7 +172,8 @@ def upload_cover_bytes(png: bytes, course_id: str) -> tuple[str, str]:
 def attach_audio_urls(course_id: str, audios: Optional[Iterable[dict]]) -> list[dict]:
     """给 audioList 逐项上传音频，写入 audio_url / audio_key。
 
-    - 已有 http(s) URL 的项（重试时非目标页）直接复用，不重复上传；
+    - 有 segments 的项逐段上传到 `{ind}/{seg}.mp3` 并写段级直链，页级字段取首段兼容旧逻辑；
+    - 已有 http(s) URL 的项/段（重试时非目标页）直接复用，不重复上传；
     - 没有本地文件或上传失败的项保持没有 audio_url，播放时按无旁白兜底；
     - OSS 未启用时原样返回，由组装层回退 base64。
     """
@@ -172,6 +182,34 @@ def attach_audio_urls(course_id: str, audios: Optional[Iterable[dict]]) -> list[
         return items
 
     for item in items:
+        segments = item.get("segments")
+        if isinstance(segments, list) and segments:
+            ind = item.get("ind") or 0
+            for seg_index, seg in enumerate(segments):
+                if not isinstance(seg, dict):
+                    continue
+                if str(seg.get("audio_url") or "").startswith(("http://", "https://")):
+                    continue
+                local = str(seg.get("audio_path") or "")
+                if not local:
+                    continue
+                url, key = upload_audio_file(local, course_id, ind, seg_index)
+                if url:
+                    seg["audio_url"] = url
+                    seg["audio_key"] = key
+            # 页级兼容字段：取第一个已上传段
+            first = next(
+                (
+                    seg for seg in segments
+                    if isinstance(seg, dict)
+                    and str(seg.get("audio_url") or "").startswith(("http://", "https://"))
+                ),
+                None,
+            )
+            if first:
+                item["audio_url"] = first["audio_url"]
+                item["audio_key"] = first.get("audio_key") or ""
+            continue
         if str(item.get("audio_url") or "").startswith(("http://", "https://")):
             continue
         local = str(item.get("audio_path") or "")
@@ -225,11 +263,15 @@ def delete_course_audios(
     if not oss_enabled() or not str(course_id or "").strip():
         return 0
 
-    keys = [
-        str(item.get("audio_key") or "")
-        for item in (audio_list or [])
-        if isinstance(item, dict)
-    ]
+    keys = []
+    for item in (audio_list or []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("audio_key"):
+            keys.append(str(item["audio_key"]))
+        for seg in (item.get("segments") or []):
+            if isinstance(seg, dict) and seg.get("audio_key"):
+                keys.append(str(seg["audio_key"]))
     deleted = _delete_keys(keys)
     deleted += _delete_prefix(course_id)
     return deleted

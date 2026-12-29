@@ -2,7 +2,10 @@ import { useRef } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 
 interface LectureTranscriptProps {
+  /** 当前正在朗读的那一段文字；老课件回退为整页讲稿 */
   text: string
+  /** 是否为分段朗读（新课件），用于单段气泡的淡入与限高 */
+  segmented?: boolean
   rootRef: RefObject<HTMLDivElement | null>
   height: number
   onHeightCommit: (height: number) => void
@@ -35,6 +38,7 @@ interface DragState {
 /** 左下讲解词面板：顶部手柄可拖拽改高度，拖到最小以下折叠，折叠后仍可拖出 */
 export default function LectureTranscript({
   text,
+  segmented = false,
   rootRef,
   height,
   onHeightCommit,
@@ -132,7 +136,12 @@ export default function LectureTranscript({
               <span className="lp-transcript-avatar" aria-hidden="true">
                 讲
               </span>
-              <p className="lp-transcript-bubble">{text}</p>
+              <p
+                key={text}
+                className={`lp-transcript-bubble${segmented ? ' is-segment' : ''}`}
+              >
+                {text}
+              </p>
             </div>
           ) : (
             <p className="lp-transcript-empty">当前页暂无讲解词</p>

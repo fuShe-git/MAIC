@@ -9,6 +9,8 @@ import type {
   DiscussionSourceItem,
 } from '../api/discussion'
 import { buildCoursePages, buildHistory, parsePageNumber } from '../utils/courseContext'
+import LectureNotes from './LectureNotes'
+import type { NotePageData } from './LectureNotes'
 import './DiscussionPanel.css'
 
 export interface DiscussionPanelProps {
@@ -26,6 +28,17 @@ export interface DiscussionPanelProps {
   onWidthChange: (width: number) => void
   /** 输入框聚焦时通知播放器暂停讲解 */
   onFocusInput?: () => void
+  /** 当前标签：笔记 / 对话 */
+  tab?: 'notes' | 'chat'
+  onTabChange?: (tab: 'notes' | 'chat') => void
+  /** 笔记面板的按页分段数据 */
+  notePages?: NotePageData[]
+  /** 当前讲解页码（从 1 开始） */
+  currentPage?: number
+  /** 当前朗读段（0 起） */
+  activeSeg?: { page: number; seg: number } | null
+  /** 点击当前页的某段开始朗读 */
+  onPlaySegment?: (seg: number) => void
 }
 
 const SOURCE_TEXT: Record<DiscussionSource, string> = {
@@ -51,6 +64,12 @@ export default function DiscussionPanel({
   width,
   onWidthChange,
   onFocusInput,
+  tab = 'chat',
+  onTabChange,
+  notePages = [],
+  currentPage,
+  activeSeg = null,
+  onPlaySegment,
 }: DiscussionPanelProps) {
   const [messages, setMessages] = useState<DiscussionMessage[]>([])
   const [input, setInput] = useState('')
@@ -260,7 +279,7 @@ export default function DiscussionPanel({
     void handleSend()
   }
 
-  const currentPage = parsePageNumber(pageLabel)
+  const labelPage = parsePageNumber(pageLabel)
   const coursePagesCount = buildCoursePages(pageList).length
 
   return (
@@ -277,30 +296,68 @@ export default function DiscussionPanel({
         onPointerCancel={handleWidthPointerEnd}
       />
       <div className="dp-tabbar">
-        <span className="dp-tab is-active">对话</span>
-        <div className="dp-tab-actions">
+        <div className="dp-tabs" role="tablist" aria-label="课件侧栏">
           <button
-            className="dp-tab-action"
+            className={`dp-tab${tab === 'notes' ? ' is-active' : ''}`}
             type="button"
-            onClick={clearDiscussion}
-            title="清空本次讨论"
-            aria-label="清空本次讨论"
+            role="tab"
+            aria-selected={tab === 'notes'}
+            onClick={() => onTabChange?.('notes')}
           >
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
-                d="M12 5v14M5 12h14"
+                d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v16H6.5A2.5 2.5 0 0 0 4 21V5.5Z"
                 stroke="currentColor"
                 strokeWidth="1.6"
-                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path d="M8 7h7M8 11h5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+            </svg>
+            笔记
+          </button>
+          <button
+            className={`dp-tab${tab === 'chat' ? ' is-active' : ''}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === 'chat'}
+            onClick={() => onTabChange?.('chat')}
+          >
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M20 15a3 3 0 0 1-3 3H9l-5 3v-6a3 3 0 0 1-1-2.2V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3v8Z"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinejoin="round"
               />
             </svg>
+            对话
           </button>
+        </div>
+        <div className="dp-tab-actions">
+          {tab === 'chat' && (
+            <button
+              className="dp-tab-action"
+              type="button"
+              onClick={clearDiscussion}
+              title="清空本次讨论"
+              aria-label="清空本次讨论"
+            >
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 5v14M5 12h14"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          )}
           <button
             className="dp-tab-action"
             type="button"
             onClick={onToggle}
-            title="收起对话"
-            aria-label="收起对话"
+            title="收起侧栏"
+            aria-label="收起侧栏"
           >
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <rect
@@ -318,6 +375,15 @@ export default function DiscussionPanel({
         </div>
       </div>
 
+      {tab === 'notes' ? (
+        <LectureNotes
+          pages={notePages}
+          currentPage={currentPage ?? parsePageNumber(pageLabel) ?? 1}
+          activeSeg={activeSeg}
+          onPlaySegment={(seg) => onPlaySegment?.(seg)}
+        />
+      ) : (
+        <>
       <div className="dp-mode-bar">
         <span className="dp-mode-title">讨论模式</span>
         <span className="dp-mode-count">当前对话 {messages.length > 0 ? 1 : 0}</span>
@@ -334,7 +400,7 @@ export default function DiscussionPanel({
             : sending
               ? '正在依据资料回答…'
               : coursePagesCount > 0
-                ? `已附带整份课件内容 · 共 ${coursePagesCount} 页${currentPage ? ` · 当前第 ${currentPage} 页` : ''}`
+                ? `已附带整份课件内容 · 共 ${coursePagesCount} 页${labelPage ? ` · 当前第 ${labelPage} 页` : ''}`
                 : '未获取到课件正文，将尝试联网检索'}
         </span>
       </div>
@@ -454,6 +520,8 @@ export default function DiscussionPanel({
           )}
         </div>
       </div>
+        </>
+      )}
     </aside>
   )
 }
