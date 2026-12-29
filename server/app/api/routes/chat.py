@@ -42,6 +42,7 @@ from app.agent.agents.assemble_agent import (
 from app.agent.agents.intent_agent import intent_agent
 from app.agent.agents.safety_agent import check_text
 from app.agent.agents.theme_agent import generate_theme_templates
+from app.agent.agents.audio_agent import synthesize_module_segments
 from app.agent.graph import is_interrupted, resume_classroom, run_classroom, start_classroom
 from app.agent.nodes import (
     _build_page,
@@ -1216,29 +1217,12 @@ async def _retry_failed_pages(
                 {"ind": ind, "stage": "pages", "error": str(page_errors[0])[:200]}
             )
 
-        # 重生成音频
-        script = _clean_script("\n".join(module.get("context") or []))
-        audio_path = ""
-        duration = estimate_duration(script)
-        if script:
-            audio_dir = user_audio_dir(phone)
-            audio_dir.mkdir(parents=True, exist_ok=True)
-            target_file = audio_dir / f"{uuid4().hex}.mp3"
-            try:
-                await tts_save(script, target_file)
-                audio_path = str(target_file)
-                try:
-                    duration = read_duration(target_file)
-                except Exception as exc:
-                    logger.warning("第 %s 页音频时长读取失败，按字数估算：%s", ind, exc)
-            except Exception as exc:
-                still_failed.append({"ind": ind, "stage": "audio", "error": str(exc)[:200]})
-        audios_by_ind[ind] = {
-            "ind": ind,
-            "context": script,
-            "audio_path": audio_path,
-            "duration": duration,
-        }
+        # 重生成音频：与正常生成同一口径，按知识点/步骤逐段合成
+        audio_dir = user_audio_dir(phone)
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        audio_item, seg_failures = await synthesize_module_segments(module, audio_dir)
+        still_failed.extend(seg_failures)
+        audios_by_ind[ind] = audio_item
 
         done_count += 1
         _emit("retry", "progress", current=done_count, total=total, ind=ind)
@@ -1265,6 +1249,43 @@ async def _retry_failed_pages(
         if Path(str(item.get("audio_path") or "")).is_file():
             continue
         ind = int(item.get("ind") or 0)
+        audio_dir = user_audio_dir(phone)
+        audio_dir.mkdir(parents=True, exist_ok=True)
+
+        # 新课件：逐段检查补齐（已有 OSS 直链或本地文件的段直接复用）
+        segments = item.get("segments")
+        if isinstance(segments, list) and segments:
+            for seg in segments:
+                if not isinstance(seg, dict):
+                    continue
+                if str(seg.get("audio_url") or "").startswith(("http://", "https://")):
+                    continue
+                if Path(str(seg.get("audio_path") or "")).is_file():
+                    continue
+                text = _clean_script(str(seg.get("context") or ""))
+                if not text:
+                    continue
+                target_file = audio_dir / f"{uuid4().hex}.mp3"
+                try:
+                    await tts_save(text, target_file)
+                    seg["audio_path"] = str(target_file)
+                    try:
+                        seg["duration"] = read_duration(target_file)
+                    except Exception as exc:
+                        logger.warning("第 %s 页段音频时长读取失败，按字数估算：%s", ind, exc)
+                except Exception as exc:
+                    logger.warning("第 %s 页段音频补合成失败，该段将无旁白：%s", ind, exc)
+            item["audio_path"] = next(
+                (str(seg.get("audio_path") or "") for seg in segments
+                 if isinstance(seg, dict) and seg.get("audio_path")),
+                "",
+            )
+            item["duration"] = sum(
+                float(seg.get("duration") or 0) for seg in segments if isinstance(seg, dict)
+            )
+            continue
+
+        # 老课件：沿用整页单段补合成
         script = _clean_script(str(item.get("context") or ""))
         if not script:
             module = next(
@@ -1275,8 +1296,6 @@ async def _retry_failed_pages(
                 script = _clean_script("\n".join(module.get("context") or []))
         if not script:
             continue
-        audio_dir = user_audio_dir(phone)
-        audio_dir.mkdir(parents=True, exist_ok=True)
         target_file = audio_dir / f"{uuid4().hex}.mp3"
         try:
             await tts_save(script, target_file)

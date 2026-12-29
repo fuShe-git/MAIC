@@ -13,9 +13,9 @@ logger = logging.getLogger(__name__)
 # 晓晓：微软中文旗舰音色，长期在线；不要用偏门音色，微软会随时下架导致 NoAudioReceived
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 
-# 单次合成失败后再试 1 次；重试前短暂等待，避开服务端瞬时限流
-TTS_ATTEMPTS = 2
-TTS_RETRY_DELAY = 0.5
+# 单次合成失败后最多再试 2 次；重试前递增等待，避开服务端瞬时限流
+TTS_ATTEMPTS = 3
+TTS_RETRY_DELAYS = (5, 10)
 
 
 async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) -> Path:
@@ -69,8 +69,9 @@ async def tts_save(text: str, out_path: str | Path, voice: str = DEFAULT_VOICE) 
             except OSError:
                 pass
             if attempt < TTS_ATTEMPTS:
-                logger.warning("TTS 合成失败，准备第 %s 次重试（%s）：%s", attempt, preview, exc)
-                await asyncio.sleep(TTS_RETRY_DELAY)
+                delay = TTS_RETRY_DELAYS[min(attempt - 1, len(TTS_RETRY_DELAYS) - 1)]
+                logger.warning("TTS 合成失败，%s 秒后准备第 %s 次重试（%s）：%s", delay, attempt, preview, exc)
+                await asyncio.sleep(delay)
 
     hint = ""
     if "No audio was received" in str(last_exc):

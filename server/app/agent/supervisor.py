@@ -25,8 +25,10 @@ from app.agent.agent import get_llm
 from app.agent.agents import AGENT_REGISTRY
 from app.agent.nodes import (
     DEFAULT_GREETING,
+    _clean_script,
     _emit,
     _ensure_new_module_content,
+    _invoke_text,
     _parse_json,
     _split_oversized_modules,
     localized,
@@ -60,34 +62,55 @@ SUPERVISOR_PROMPT = """你是 MAIC 多智能体课堂的主管，负责决定下
 示例：{{"next": ["page_agent", "audio_agent"]}}"""
 
 # 流程页判定：由主管统一决定，大纲阶段不再自行打标，避免几乎每页都被标成流程图。
-# 判定为「需要」时，主管给出完整流程节点列表，作为额外的一页插入整体大纲，
-# 整体大纲的每个模块仍各自生成一页，不删除、不合并任何原页。
+# 判定为「需要」时，主管给出完整流程节点列表，作为额外的一页插在「把这条流程
+# 完整讲清楚的那个原模块」之后（该知识点的下方），不删除、不合并任何原页。
 DIAGRAM_DECISION_PROMPT = """你是 MAIC 多智能体课堂的主管，负责判断这套课件是否真的需要一张「交互式流程图」。
 
 判断标准（必须全部满足，缺一不可）：
 1. 课程里存在一条明确的、按先后顺序推进的流程或状态流转（例如订单从下单到送达、请求从发起到响应、回合按阶段推进）；
 2. 这条流程至少有 3 个关键节点，且节点之间有明确的先后依赖或状态变化；
-3. 用图展示明显比普通的要点页面更清楚（例如有分支、有责任交接、有状态跃迁）。
+3. 用图展示明显比普通的要点页面更清楚（例如有分支、有责任交接、有状态跃迁）；
+4. 大纲里确实有「专门把这条流程完整讲清楚的那一页知识」，流程图能紧接在它下方作为图解补充。
 
 以下情况一律判定为「不需要」：
 - 只是并列罗列概念、分类、特点、性质，没有先后顺序；
 - 历史分期、时间线、朝代更替、事件年表等按时间排列的知识点，即使有先后，也只是并列讲述，并非有依赖与状态流转的流程；
 - 只是讲解一个定义、公式、原理、背景；
 - 节点少于 3 个，或者只是简单的操作清单，没有分支或状态变化；
-- 课程里虽然出现「流程」二字，但内容其实是可并列的知识点。
+- 课程里虽然出现「流程」二字，但内容其实是可并列的知识点；
+- 大纲里没有专门讲这条流程的模块，只是零散提到，找不到可以紧接其后的合适位置。
 
 拿不准时一律判定为 needDiagram=false；宁可少出一张流程图，也不要把普通课件误判成流程。
 
-整套课件最多只允许一张流程图。流程图是额外的独立一页，不会删除或合并整体大纲的原有页面。如果需要，把这条流程提炼成一个完整的节点列表，按先后顺序排列，不要遗漏关键节点。
+整套课件最多只允许一张流程图。流程图是额外的独立一页，插在「完整讲完这条流程的那个原模块」之后，作为该知识点的图解，不删除或合并整体大纲的原有页面，也绝不插在整套课件的第一页之前。如果需要，把这条流程提炼成一个完整的节点列表，按先后顺序排列，不要遗漏关键节点。
 
 当前课件大纲（模块序号 | 简介 | 知识点）：
 {catalog}
 
 输出要求：只输出 JSON，不要解释文字，不要代码块围栏。
 不需要时：{{"needDiagram": false}}
-需要时：{{"needDiagram": true, "mergeInds": [模块序号列表], "title": "完整流程标题（8字内）", "summary": "一句话说明这条流程（25~45字）", "nodes": [{{"label": "节点标题（8字内）", "detail": "该节点的角色/动作/输出，用换行分隔成2~4行"}}]}}
-mergeInds 仅用于定位这张流程图插在原大纲的哪个位置（列出与这条流程最相关的原模块序号，至少 1 个），不会删除这些原页；nodes 必须覆盖整条流程的全部关键节点（至少 3 个），按先后顺序排列；不要用课程里已有的模块标题原样堆砌，要提炼成流程节点。
+需要时：{{"needDiagram": true, "mergeInds": [模块序号], "title": "完整流程标题（8字内）", "summary": "一句话说明这条流程（25~45字）", "nodes": [{{"label": "节点标题（8字内）", "detail": "该节点的角色/动作/输出，用换行分隔成2~4行"}}]}}
+mergeInds 只填 1 个序号：把这条流程的各个阶段/节点逐一讲清楚的那个原模块的序号（例如专门讲「回合流程」「五个阶段」的那一页），流程图会插在它下方；不要填课程开篇的定位、入门、总览页，也不要填只讲流程里某一个单独节点的页（例如只讲「判定阶段」的页）；没有这样的模块就输出 needDiagram=false。不会删除这些原页；nodes 必须覆盖整条流程的全部关键节点（至少 3 个），按先后顺序排列；不要用课程里已有的模块标题原样堆砌，要提炼成流程节点。
 {hint}"""
+
+
+# 流程页口播稿与前后页衔接：流程页是后插入的独立页，其读白不能只用节点说明文案，
+# 否则前后页会像没见过它一样直接相连。此 prompt 一次性产出逐节点口播稿与邻页衔接改写。
+DIAGRAM_NARRATION_PROMPT = """你是 MAIC 的课件讲稿撰写助手，负责给一张「交互式流程图」补写逐节点口播讲稿，并把它与前后两页自然衔接起来。
+
+输入：整套课件主题、流程图所在页码、流程节点列表（标题与说明）、上一页的标题与末尾讲稿、下一页的标题与开头讲稿。
+要求：
+1. 为每一个流程节点各写一条口播讲稿，条数与节点数完全一致、顺序一一对应，每条 130~200 字，讲清该节点的角色、动作与状态变化，可配一个小例子或常见误区，帮助听众顺着图一步步听懂；
+2. 第 1 条要顺着上一页的语境自然引出这张流程图（点明为什么在这里用一张图串起来看，而不是生硬复述上一页标题），之后每条都先接住上一条再讲本节点；最后一条自然收束，并为下一页做好铺垫，但不要提前把下一页的内容讲掉；
+3. 同时给出 prevTail 与 nextHead：
+   - prevTail：以上一页末尾讲稿为基础，只调整最后一句，让它自然引出紧接着的这张流程图，其余内容尽量保持原意与篇幅；若没有上一页则给空字符串；
+   - nextHead：以下一页开头讲稿为基础，只调整开头一句，让它自然接住刚看过的流程图，其余内容尽量保持原意与篇幅；若没有下一页则给空字符串；
+4. 过渡方式要结合上下文且丰富多样：可用顺承上一页结论、回扣上一页的例子或误区、因果推进、场景延续、对比转折、先点明本页定位再展开等手法；严禁反复套用「上一页我们讲到」「上一页讲了」「接下来我们看」这类千篇一律的开场白；
+5. 只用口语和自然标点（跟随本次语言要求）：不要 markdown 符号、括号注释、编号前缀、项目符号，不要出现提问式互动（例如中文的「你有没有想过」「大家想一想」）；本页最多出现一次类似的口头提醒；
+6. 不要输出 HTML 或解释文字。
+
+输出要求：只输出 JSON，不要代码块围栏。
+示例：{"prevTail": "……", "narration": ["……", "……", "……"], "nextHead": "……"}"""
 
 
 # ── 状态校验 ────────────────────────────────────────────────────────────────
@@ -179,25 +202,122 @@ def _state_summary(state: dict) -> str:
     return "\n".join(lines)
 
 
+async def _harmonize_diagram_narration(
+    topic: str, modules: list[dict], diagram_pos: int
+) -> list[dict]:
+    """为流程图页补写逐节点口播稿，并理顺它与前后页的衔接。
+
+    流程图页的 context[] 是节点说明文案（供生成流程图 HTML 使用），不能直接当读白；
+    这里另写 narration[] 供音频合成与笔记面板使用，同时微调上一页末句与下一页首句，
+    让三页读白首尾相接，不出现「上下页像没见过这张流程页」的断裂。
+    任何异常都只保留原讲稿兜底，不影响生成链路。
+    """
+    diagram = modules[diagram_pos]
+    titles = [str(t).strip() for t in (diagram.get("title") or []) if str(t).strip()]
+    contexts = [str(c).strip() for c in (diagram.get("context") or []) if str(c).strip()]
+    count = min(len(titles), len(contexts))
+    if count < 3:
+        return modules
+
+    prev_module = modules[diagram_pos - 1] if diagram_pos > 0 else None
+    next_module = modules[diagram_pos + 1] if diagram_pos + 1 < len(modules) else None
+    if prev_module is None and next_module is None:
+        diagram["narration"] = contexts[:count]
+        return modules
+
+    prev_hint = ""
+    if prev_module:
+        prev_titles = "、".join(
+            str(t).strip() for t in (prev_module.get("title") or []) if str(t).strip()
+        )
+        prev_context = [str(c).strip() for c in (prev_module.get("context") or []) if str(c).strip()]
+        prev_hint = (
+            f"上一页（第 {prev_module.get('ind', diagram_pos)} 页）标题：{prev_titles or '（无）'}\n"
+            f"上一页末尾讲稿：…{prev_context[-1][-160:] if prev_context else ''}\n"
+        )
+    next_hint = ""
+    if next_module:
+        next_titles = "、".join(
+            str(t).strip() for t in (next_module.get("title") or []) if str(t).strip()
+        )
+        next_context = [str(c).strip() for c in (next_module.get("context") or []) if str(c).strip()]
+        next_hint = (
+            f"下一页（第 {next_module.get('ind', diagram_pos + 2)} 页）标题：{next_titles or '（无）'}\n"
+            f"下一页开头讲稿：{next_context[0][:120] if next_context else ''}\n"
+        )
+
+    nodes = "\n".join(
+        f"{i}. {titles[i - 1]}：{contexts[i - 1]}" for i in range(1, count + 1)
+    )
+    diagram_title = str(diagram.get("diagramTitle") or "").strip()
+    user_prompt = (
+        f"整套课件主题（必须逐字围绕）：{topic}\n"
+        f"流程图是第 {diagram.get('ind', diagram_pos + 1)} 页，流程标题：{diagram_title or '（见节点列表）'}\n"
+        f"流程节点（共 {count} 个，按顺序逐条写讲稿）：\n{nodes}\n\n"
+        f"{prev_hint}{next_hint}"
+        f"请为上面 {count} 个节点各写一条口播讲稿（narration 数组长度必须等于 {count}），"
+        "并给出 prevTail 与 nextHead。"
+    )
+    try:
+        raw = await _invoke_text(
+            DIAGRAM_NARRATION_PROMPT, user_prompt, temperature=0.5, json_mode=True
+        )
+        data = _parse_json(raw)
+        if not isinstance(data, dict):
+            raise ValueError("流程页讲稿未返回合法 JSON")
+        narration = [
+            _clean_script(text)
+            for text in (data.get("narration") or [])
+            if isinstance(text, str)
+        ]
+        narration = [text for text in narration if text]
+        if len(narration) < count:
+            raise ValueError(f"节点口播稿条数不足：{len(narration)} < {count}")
+        diagram["narration"] = narration[:count]
+
+        prev_tail = _clean_script(str(data.get("prevTail") or ""))
+        if prev_module and 30 <= len(prev_tail) <= 400:
+            prev_context = list(prev_module.get("context") or [])
+            if prev_context:
+                prev_context[-1] = prev_tail
+                prev_module["context"] = prev_context
+
+        next_head = _clean_script(str(data.get("nextHead") or ""))
+        if next_module and 30 <= len(next_head) <= 400:
+            next_context = list(next_module.get("context") or [])
+            if next_context:
+                next_context[0] = next_head
+                next_module["context"] = next_context
+    except Exception as exc:
+        logger.warning("流程页口播稿/衔接重写失败，沿用节点说明兜底：%s", exc)
+        diagram["narration"] = contexts[:count]
+    return modules
+
+
 async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool]:
     """主管判定流程页：严格触发；需要时按流程图大纲额外新增一张流程图页。
 
-    整体大纲的每个模块各自照常生成一页，流程图页只作为额外一页插入，不删除、
-    不合并任何原有页。返回 (新大纲, 是否含流程图页)。任何异常都按「不需要流程图」
-    兜底，保证普通课件不受影响；大模型漏标/多标也由这里统一纠正。
+    整体大纲的每个模块各自照常生成一页，流程图页只作为额外一页插入在「把这条流程
+    完整讲清楚的那个原模块」下方，不删除、不合并任何原有页。返回 (新大纲, 是否含
+    流程图页)。任何异常都按「不需要流程图」兜底，保证普通课件不受影响；大模型
+    漏标/多标也由这里统一纠正。
     """
     modules = [dict(m) for m in (catalog or []) if isinstance(m, dict)]
     if not modules:
         return catalog or [], False
 
     # 用户已在确认页手动把某页标为「流程图」：该页自身即流程图页，
-    # 不再额外新增，也不合并其他页，直接返回原大纲并跳过主管自动判定。
-    user_marked = any(
-        str(m.get("pageKind") or "").strip().lower() == "diagram" for m in modules
+    # 不再额外新增，也不合并其他页；但仍需补写逐节点口播稿与前后页衔接。
+    marked_pos = next(
+        (
+            i for i, m in enumerate(modules)
+            if str(m.get("pageKind") or "").strip().lower() == "diagram"
+        ),
+        None,
     )
-    if user_marked:
+    if marked_pos is not None:
         logger.info("用户已手动指定流程图页，跳过主管自动判定与新增")
-        return modules, True
+        return await _harmonize_diagram_narration(topic, modules, marked_pos), True
 
     lines = []
     for module in modules:
@@ -254,15 +374,19 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
         _clear_marks()
         return modules, False
 
-    # mergeInds 仅用于定位这张流程图对应的原大纲页范围（不删除原页）：
-    # 取最早匹配位置插入，无有效位置时追加到末尾。
+    # mergeInds 定位「把这条流程完整讲清楚的那个原模块」，流程图插在它下方（之后）；
+    # 找不到明确对应模块时按用户要求本次课件不要流程页，不追加到末尾凑数。
     merge_inds = {
-        int(ind) for ind in (data.get("mergeInds") or []) if str(ind).lstrip("-").isdigit()
+        int(ind) for ind in (data.get("mergeInds") or []) if str(ind).strip().isdigit()
     }
     positions = [
         i for i, m in enumerate(modules) if int(m.get("ind") or 0) in merge_inds
     ]
-    insert_at = min(positions) if positions else len(modules)
+    if not positions:
+        logger.info("主管判定需要流程图，但找不到对应知识模块，本次不生成流程图")
+        _clear_marks()
+        return modules, False
+    insert_at = max(positions) + 1
 
     diagram_module = {
         "ind": 0,  # 下方统一重排
@@ -279,6 +403,7 @@ async def _decide_diagram_catalog(topic: str, catalog: list) -> tuple[list, bool
     decided.insert(insert_at, diagram_module)
     for ind, module in enumerate(decided, 1):
         module["ind"] = ind
+    decided = await _harmonize_diagram_narration(topic, decided, insert_at)
     logger.info(
         "主管新增流程图页：原大纲 %s 页 → %s 页，插入位置第 %s 页，节点 %s 个",
         len(modules),

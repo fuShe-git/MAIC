@@ -2,7 +2,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties } from 'react'
 import type { PageItem } from '../api/chat'
 import { buildOutlineItems, parsePageNumber, parsePageTotal } from '../utils/courseContext'
-import { goToCoursePage } from '../utils/coursewareControl'
+import {
+  getCoursePlaybackState,
+  goToCoursePage,
+  playCourseSegment,
+  readCoursePageSegments,
+} from '../utils/coursewareControl'
+import type { PageSegmentPayload } from '../utils/coursewareControl'
 import { enhanceDiagramFrame, enhanceDiagramPages } from '../utils/diagramEnhance'
 import { pickCourseSource } from '../utils/courseSource'
 import type { CourseSourceKind } from '../utils/courseSource'
@@ -13,6 +19,8 @@ import { useI18n } from '../i18n/context'
 import DiscussionPanel from './DiscussionPanel'
 import LectureControls from './LectureControls'
 import type { LectureControlsProps } from './LectureControls'
+import LectureNotes from './LectureNotes'
+import type { NotePageData } from './LectureNotes'
 import LectureOutline from './LectureOutline'
 import LectureTranscript from './LectureTranscript'
 import PlayerTopActions from './PlayerTopActions'
@@ -66,8 +74,16 @@ export default function LecturePlayer({
   const [failed, setFailed] = useState<CourseSourceKind[]>([])
   const [frameReady, setFrameReady] = useState(false)
   const [pageLabel, setPageLabel] = useState('1 / 1')
-  /** 讨论区展开状态；窄屏时表现为覆盖抽屉 */
-  const [discussionOpen, setDiscussionOpen] = useState(false)
+  /** 右侧面板展开状态；宽屏默认展开并展示笔记，窄屏表现为覆盖抽屉 */
+  const [discussionOpen, setDiscussionOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth > 900,
+  )
+  /** 右侧面板标签：笔记与对话并存，对话内容保持不变 */
+  const [panelTab, setPanelTab] = useState<'notes' | 'chat'>('notes')
+  /** 每页的分段讲稿（从同源课件 iframe 的 data-segments 读取；老课件为空） */
+  const [segmentsByPage, setSegmentsByPage] = useState<PageSegmentPayload[][]>([])
+  /** 播放器当前页与当前段（0 起）；老课件为 null */
+  const [activeSeg, setActiveSeg] = useState<{ page: number; seg: number } | null>(null)
   const [playing, setPlaying] = useState(false)
   /** 课件已进入课后练习：底部控制区切换为「重新观看」 */
   const [quizMode, setQuizMode] = useState(false)
@@ -285,6 +301,17 @@ export default function LecturePlayer({
     if (start) setPlaying(start === '暂停')
     // 课件脚本在进入练习时给 body 打标记，前端据此切换底部控制区
     setQuizMode(doc.body.classList.contains('quiz-mode'))
+    // 同步当前段：新课件由 getState() 给出，老课件置空走整页文本
+    const state = getCoursePlaybackState(frameRef.current)
+    if (state) {
+      setActiveSeg((prev) =>
+        prev && prev.page === state.page && prev.seg === state.seg
+          ? prev
+          : { page: state.page, seg: state.seg },
+      )
+    } else {
+      setActiveSeg(null)
+    }
   }, [autoPlay, apiAvailableRef])
 
   // 课件就绪后轮询内部状态（卸载即清理，防止内存泄漏）
@@ -320,9 +347,30 @@ export default function LecturePlayer({
     // 旧课件的流程图页也支持点击任意节点看详情（内层 iframe 可能稍后才就绪）
     enhanceDiagramPages(doc)
     window.setTimeout(() => enhanceDiagramPages(doc), 800)
+    setSegmentsByPage(readCoursePageSegments(frameRef.current))
     setFrameReady(true)
     syncFromFrame()
   }, [markFailed, syncFromFrame])
+
+  /** 点击笔记当前页的某段：只定位本页语音，绝不调用 jumpToPage */
+  const handlePlaySegment = useCallback(
+    (seg: number) => {
+      const frame = frameRef.current
+      if (!frame || source.kind !== 'html') return
+      const state = getCoursePlaybackState(frame)
+      const currentPageNo = parsePageNumber(pageLabel)
+      // 非当前讲解页或老课件（无分段接口）静默无操作
+      if (!state || !currentPageNo || state.page !== currentPageNo - 1) return
+      if (!playCourseSegment(frame, seg)) return
+      setActiveSeg({ page: state.page, seg })
+      manualNavRef.current = true
+      window.setTimeout(() => {
+        syncFromFrame()
+        manualNavRef.current = false
+      }, 0)
+    },
+    [source.kind, pageLabel, syncFromFrame],
+  )
 
   /** 触发课件内部按钮（脚本是 IIFE，未暴露全局函数，只能点 DOM） */
   const clickInside = useCallback(
@@ -452,21 +500,49 @@ export default function LecturePlayer({
     outlineItems.length > 1 && (source.kind === 'html' || source.kind === 'pages')
   const outlineVisible = showOutline && outlineOpen
   const outlineCurrentPage = source.kind === 'pages' ? pageIndex + 1 : cur
-  const transcript = useMemo(() => {
-    const current = parsePageNumber(activePageLabel)
-    if (!current) return ''
-    const page = pageList.find((item) => Number(item.ind) === current) ?? pageList[current - 1]
-    // context 由后端按「标题：口播稿」逐行拼接，下方只展示冒号后的正文
-    return (page?.context ?? '')
+  /** context 由后端按「标题：口播稿」逐行拼接，去掉冒号前的标题 */
+  const pageLines = useCallback((context: string) => {
+    return context
       .trim()
-      .split('\n')
+      .split(/\r?\n/)
       .map((line) => {
-        const colon = line.indexOf('：')
+        const colon = line.search(/[：:]/)
         return colon >= 0 ? line.slice(colon + 1).trim() : line.trim()
       })
       .filter(Boolean)
-      .join('\n')
-  }, [activePageLabel, pageList])
+  }, [])
+  /** 当前朗读段文本（新课件）；老课件回退为整页文本 */
+  const transcript = useMemo(() => {
+    const current = parsePageNumber(activePageLabel)
+    if (!current) return ''
+    const seg = activeSeg && activeSeg.page === current - 1
+      ? segmentsByPage[activeSeg.page]?.[activeSeg.seg]?.t?.trim()
+      : ''
+    if (seg) return seg
+    if (segmentsByPage.some((list) => list.length > 0)) return ''
+    const page = pageList.find((item) => Number(item.ind) === current) ?? pageList[current - 1]
+    return pageLines(page?.context ?? '').join('\n')
+  }, [activePageLabel, activeSeg, segmentsByPage, pageList, pageLines])
+  /** 笔记面板数据：新课件按独立语音分段，老课件只读展示全文 */
+  const notePages = useMemo<NotePageData[]>(() => {
+    return pageList.map((page, index) => {
+      const segs = segmentsByPage[index] ?? []
+      const lines = pageLines(page.context ?? '')
+      const firstLine = (page.context ?? '').trim().split(/\r?\n/)[0] ?? ''
+      const colon = firstLine.search(/[：:]/)
+      const rawTitle = (colon >= 0 ? firstLine.slice(0, colon) : firstLine)
+        .replace(/^#+\s*/, '')
+        .replace(/^\s*\d+\s*[.、)]\s*/, '')
+        .replace(/\*\*/g, '')
+        .trim()
+      return {
+        page: index + 1,
+        title: rawTitle || `第 ${index + 1} 页`,
+        segments: segs.length > 0 ? segs.map((s) => s.t).filter(Boolean) : lines,
+        segmented: segs.length > 0,
+      }
+    })
+  }, [pageList, segmentsByPage, pageLines])
   const showLoadMask = source.kind === 'html' && !frameReady
   const allFailed = source.kind === 'none' && failed.length > 0
 
@@ -659,12 +735,19 @@ export default function LecturePlayer({
           onFocusInput={pauseCourseware}
           width={discussionWidth}
           onWidthChange={setDiscussionWidth}
+          tab={panelTab}
+          onTabChange={setPanelTab}
+          notePages={notePages}
+          currentPage={parsePageNumber(activePageLabel) ?? 1}
+          activeSeg={activeSeg}
+          onPlaySegment={handlePlaySegment}
         />
       </main>
 
       <div className="lp-bottom">
         <LectureTranscript
           text={transcript}
+          segmented={segmentsByPage.some((list) => list.length > 0)}
           rootRef={rootRef}
           height={lowerHeight}
           onHeightCommit={setLowerHeight}

@@ -14,6 +14,7 @@
 """
 
 import base64
+import json
 import logging
 import shutil
 from html import escape
@@ -76,7 +77,8 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   var nextBtn = document.getElementById('next');
   var startBtn = document.getElementById('start');
   var idx = 0;
-  var loadedInd = -1;   // player 当前加载的是第几页音频（-1 表示还没加载过）
+  var segIdx = 0;
+  var loadedSrc = '';   // player 当前加载的音频地址（'' 表示未加载）
   var timer = null;     // 无音频页的自动翻页计时器
   var timerEnd = 0;     // 计时器计划触发的时间戳，暂停时用它算剩余停留
   var remaining = 0;    // 无音频页暂停后剩余的停留毫秒
@@ -85,12 +87,60 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   var rate = 1;
   var volume = 1;
 
+  function pageMs(i) {
+    return parseFloat(pages[i].getAttribute('data-duration')) * 1000 || {{EMPTY_MS}};
+  }
+
+  // 把每页统一抽象成段队列：新课件读 data-segments，老课件把 data-audio 包成单段
+  function readSegments(p, i) {
+    var raw = p.getAttribute('data-segments');
+    if (raw) {
+      try {
+        var arr = JSON.parse(raw);
+        if (Array.isArray(arr) && arr.length) {
+          var list = arr.filter(function (s) { return s && typeof s === 'object'; })
+            .map(function (s) {
+              return { t: String(s.t || ''), a: String(s.a || ''), d: parseFloat(s.d) || 0 };
+            });
+          if (list.length) return { segmented: true, list: list };
+        }
+      } catch (e) {
+        console.warn('课件分段数据解析失败，回退整页音频', e);
+      }
+    }
+    return {
+      segmented: false,
+      list: [{ t: '', a: p.getAttribute('data-audio') || '', d: pageMs(i) / 1000 }]
+    };
+  }
+
+  var pageSegments = pages.map(function (p, i) { return readSegments(p, i); });
+
   // 向当前页 iframe 转发 widget 消息：流程图页据此重置或推进节点
   function postToActivePage(data) {
     var frame = pages[idx];
     if (frame && frame.contentWindow) {
       try { frame.contentWindow.postMessage(data, '*'); } catch (e) {}
     }
+  }
+
+  // 流程图页：按当前朗读段推进到对应的 revealOrder 节点
+  function revealForSegment(i, s) {
+    var frame = pages[i];
+    if (!frame || String(frame.getAttribute('data-page-kind') || '') !== 'diagram') return;
+    try {
+      var doc = frame.contentDocument;
+      if (!doc) return;
+      var cfg = doc.getElementById('widget-config');
+      var parsed = JSON.parse(cfg ? (cfg.textContent || '{}') : '{}');
+      var order = Array.isArray(parsed.revealOrder)
+        ? parsed.revealOrder
+        : (parsed.nodes || []).map(function (n) { return n.id; });
+      var nodeId = order[s];
+      if (nodeId != null) {
+        postToActivePage({ type: 'REVEAL_ELEMENT', target: '#node-' + String(nodeId) });
+      }
+    } catch (e) {}
   }
 
   function clamp(value, min, max) {
@@ -103,7 +153,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     player.volume = volume;
   }
 
-  // 自动翻页入口：音频播完与无音频页定时结束都走这里
+  // 自动翻页入口：整页段播完与无音频页定时结束都走这里
   function advance() {
     if (!autoPlay) { stop(); return; }
     // 练习页是最后一页：停留等待作答，不再自动翻页
@@ -122,17 +172,13 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
   function syncBtn() { startBtn.textContent = playing ? '暂停' : '播放'; }
 
-  function pageMs(i) {
-    return parseFloat(pages[i].getAttribute('data-duration')) * 1000 || {{EMPTY_MS}};
-  }
-
   function schedule(ms) {
     timerEnd = Date.now() + ms;
     timer = setTimeout(advance, ms);
   }
 
-  // 从第 i 页开头完整播放（切页、自动翻页、重新播放都走这里）
-  function play(i) {
+  // 从第 i 页的第 s 段开始播放，段播完自动接本页下一段，页末再走 advance()
+  function playPageSegment(i, s) {
     if (i < 0 || i >= pages.length) {
       stop();
       // 旧课件没有练习页时，自然播完最后一页仍通知外部（兼容旧片段）
@@ -143,6 +189,9 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     }
     var pageChanged = (idx !== i);
     idx = i;
+    var info = pageSegments[i];
+    var segs = info ? info.list : [];
+    segIdx = segs.length ? Math.max(0, Math.min(segs.length - 1, parseInt(s, 10) || 0)) : -1;
     render();
     // 切到流程图页时从第 1 步重新揭示，避免回到旧进度
     if (pageChanged) postToActivePage({ type: 'RESET_DIAGRAM' });
@@ -151,23 +200,38 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     remaining = 0;
     if (quizIndex >= 0 && i === quizIndex) {
       // 练习页无旁白、不计时：保持画面等待作答
-      loadedInd = -1;
+      loadedSrc = '';
       playing = false;
       syncBtn();
       return;
     }
-    var audio = pages[i].getAttribute('data-audio');
+    var seg = segIdx >= 0 ? segs[segIdx] : null;
+    var audio = seg ? seg.a : '';
+    if (seg && info.segmented) revealForSegment(i, segIdx);
     if (audio) {
       player.src = audio;
+      loadedSrc = audio;
       applyAudioSettings();
-      loadedInd = i;
       player.play().catch(function () {});
     } else {
-      loadedInd = -1;
-      schedule(pageMs(i));
+      loadedSrc = '';
+      schedule(seg ? (parseFloat(seg.d) * 1000 || {{EMPTY_MS}}) : pageMs(i));
     }
     playing = true;
     syncBtn();
+  }
+
+  // 从第 i 页开头完整播放（切页、自动翻页、重新播放都走这里）
+  function play(i) { playPageSegment(i, 0); }
+
+  // 单段音频播完：段队列还有下一段则续播，否则自动翻页
+  function onSegmentEnded() {
+    var info = pageSegments[idx];
+    if (info && info.segmented && segIdx + 1 < info.list.length) {
+      playPageSegment(idx, segIdx + 1);
+    } else {
+      advance();
+    }
   }
 
   // 暂停：音频挂起；无音频页记下剩余停留时间，恢复时续上
@@ -187,18 +251,20 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     if (playing) { stop(); return; }
     if (!pages.length) return;
     if (quizIndex >= 0 && idx === quizIndex) return;
-    var audio = pages[idx].getAttribute('data-audio');
+    var info = pageSegments[idx];
+    var seg = info && segIdx >= 0 ? info.list[segIdx] : null;
+    var audio = seg ? seg.a : '';
     if (audio) {
-      if (loadedInd !== idx || player.ended) { play(idx); return; }
+      if (loadedSrc !== audio || player.ended) { playPageSegment(idx, segIdx); return; }
       player.play().catch(function () {});
     } else {
-      schedule(remaining || pageMs(idx));
+      schedule(remaining || (seg ? (parseFloat(seg.d) * 1000 || {{EMPTY_MS}}) : pageMs(idx)));
     }
     playing = true;
     syncBtn();
   }
 
-  player.addEventListener('ended', advance);
+  player.addEventListener('ended', onSegmentEnded);
   startBtn.addEventListener('click', function () { toggle(); });
   prevBtn.addEventListener('click', function () { play(idx - 1); });
   nextBtn.addEventListener('click', function () { play(idx + 1); });
@@ -211,7 +277,8 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     player.pause();
     clearTimeout(timer); timer = null;
     remaining = 0;
-    loadedInd = -1;
+    loadedSrc = '';
+    segIdx = 0;
     var pageChanged = (idx !== next);
     idx = next;
     render();
@@ -223,12 +290,28 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   render();
   syncBtn();
 
-  // 父页面通过同源 iframe 调用，统一控制自动播放 / 倍速 / 音量 / 跳页
+  // 父页面通过同源 iframe 调用，统一控制自动播放 / 倍速 / 音量 / 跳页 / 段点播
   window.__coursePlayer = {
     setAutoPlay: function (value) { autoPlay = !!value; },
     setRate: function (value) { rate = clamp(value || 1, 0.25, 4); applyAudioSettings(); },
     setVolume: function (value) { volume = clamp(value || 0, 0, 1); applyAudioSettings(); },
     goTo: goTo,
+    // 仅在当前页内跳段并从该段播到页尾；老课件无分段时静默返回 false
+    playSegment: function (s) {
+      var info = pageSegments[idx];
+      if (!info || !info.segmented) return false;
+      playPageSegment(idx, s);
+      return true;
+    },
+    getState: function () {
+      var info = pageSegments[idx];
+      return {
+        page: idx,
+        seg: (info && info.segmented) ? segIdx : -1,
+        playing: playing,
+        segCount: (info && info.segmented) ? info.list.length : 0
+      };
+    },
     // 流程图专用：推进到指定节点，或重置到第 1 步
     revealNode: function (id) {
       postToActivePage({ type: 'REVEAL_ELEMENT', target: '#node-' + String(id) });
@@ -296,22 +379,51 @@ def build_course_html(
     """
     audio_by_ind = {int(a.get("ind") or 0): a for a in audios}
 
+    def _resolve_uri(url: str, local_path: str) -> str:
+        """OSS 直链优先；OSS 启用但上传失败返回空；否则回退本地 base64。"""
+        if url:
+            return url
+        if oss_enabled():
+            return ""
+        return _audio_data_uri(local_path)
+
     frames: list[str] = []
     for index, page in enumerate(pages):
         ind = int(page.get("ind") or index + 1)
         audio = audio_by_ind.get(ind, {})
-        url = str(audio.get("audio_url") or "").strip()
         duration = float(audio.get("duration") or 0)
-        if url:
-            # OSS 公共读直链：HTML 只存 URL，体积不再随音频增长
-            uri = escape(url, quote=True)
-        elif oss_enabled():
-            # OSS 已启用但该页上传失败：按无旁白处理，时长置 0 让播放器走 8 秒兜底翻页
-            uri = ""
-            duration = 0
+        segments_raw = audio.get("segments") if isinstance(audio, dict) else None
+        segments_payload: list[dict] = []
+        if isinstance(segments_raw, list) and segments_raw:
+            for seg in segments_raw:
+                if not isinstance(seg, dict):
+                    continue
+                seg_uri = _resolve_uri(
+                    str(seg.get("audio_url") or "").strip(),
+                    seg.get("audio_path") or "",
+                )
+                segments_payload.append({
+                    "t": str(seg.get("context") or ""),
+                    "a": seg_uri,
+                    "d": float(seg.get("duration") or 0),
+                })
+            duration = sum(float(seg.get("d") or 0) for seg in segments_payload)
+
+        if segments_payload:
+            # 新课件：写分段数据（JSON 转义后放进属性），不再重复写 data-audio
+            audio_attr = 'data-segments="{}"'.format(
+                escape(json.dumps(segments_payload, ensure_ascii=False, separators=(",", ":")), quote=True)
+            )
         else:
-            # OSS 未配置（本地开发）：保留旧的 base64 内嵌，课件仍可离线播放
-            uri = _audio_data_uri(audio.get("audio_path") or "")
+            # 老课件：沿用整页单段 data-audio
+            uri = _resolve_uri(
+                str(audio.get("audio_url") or "").strip(),
+                audio.get("audio_path") or "",
+            )
+            if oss_enabled() and not uri:
+                duration = 0
+            audio_attr = 'data-audio="{}"'.format(escape(uri, quote=True))
+
         page_html = str(page.get("htmlpage") or "")
         page_kind = (
             "diagram"
@@ -325,9 +437,9 @@ def build_course_html(
             page_html = inject_diagram_enhance(page_html)
         srcdoc = escape(page_html, quote=True)
         frames.append(
-            '<iframe class="page" data-ind="{}" data-duration="{:.2f}" data-audio="{}" '
+            '<iframe class="page" data-ind="{}" data-duration="{:.2f}" {} '
             'data-page-kind="{}" srcdoc="{}"></iframe>'.format(
-                ind, duration, uri, escape(page_kind, quote=True), srcdoc
+                ind, duration, audio_attr, escape(page_kind, quote=True), srcdoc
             )
         )
 

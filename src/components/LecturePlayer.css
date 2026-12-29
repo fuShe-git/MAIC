@@ -779,6 +779,22 @@
   line-height: 1.85;
   white-space: pre-wrap;
   word-break: break-word;
+  animation: lp-segment-in 0.18s ease both;
+}
+
+.lp-transcript-bubble.is-segment {
+  overflow-wrap: anywhere;
+}
+
+@keyframes lp-segment-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .lp-transcript-empty {

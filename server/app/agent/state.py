@@ -32,6 +32,9 @@ class CatalogModule(TypedDict):
     pageKind: str
     # 主管合并流程页时给出的完整流程标题（可选）
     diagramTitle: str
+    # 流程图页专用的逐节点口播稿（可选，与 title 一一对应，运行时写入）：
+    # 存在时音频/读白优先读它，context 保留为该流程图的页面说明文案。
+    narration: list[str]
 
 
 class ThemeTemplate(TypedDict):

@@ -1,0 +1,238 @@
+/* ---------- 笔记侧栏：按页分段展示独白 ---------- */
+
+.ln-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 12px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(139, 123, 255, 0.4) transparent;
+  animation: dp-message-in 0.2s ease both;
+}
+
+.ln-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ln-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(139, 123, 255, 0.35);
+}
+
+.ln-legacy {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #77778c;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.ln-page {
+  padding: 12px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  background: #121626;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.ln-page.is-current {
+  border-color: rgba(139, 123, 255, 0.42);
+  background: linear-gradient(160deg, rgba(139, 123, 255, 0.14), rgba(18, 22, 38, 0.96) 48%);
+  box-shadow: 0 10px 30px -22px rgba(139, 123, 255, 0.75);
+}
+
+.ln-page.is-muted {
+  opacity: 0.72;
+}
+
+.ln-page-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ln-page-no {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #bdbad6;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.ln-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(139, 123, 255, 0.7);
+}
+
+.ln-page.is-muted .ln-dot {
+  background: #6e7191;
+  box-shadow: none;
+}
+
+.ln-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(139, 123, 255, 0.22);
+  color: #cfc7ff;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.ln-page-title {
+  margin: 7px 0 10px;
+  color: #f2f1fb;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.ln-page.is-muted .ln-page-title {
+  color: #c9c9da;
+}
+
+.ln-segs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ln-seg {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #c9c9da;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: left;
+  cursor: default;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.ln-seg.is-playable:hover:not(:disabled) {
+  background: rgba(139, 123, 255, 0.14);
+  border-color: rgba(139, 123, 255, 0.35);
+  color: #f2f1fb;
+  cursor: pointer;
+}
+
+.ln-seg.is-playing {
+  border-color: rgba(255, 162, 92, 0.75);
+  background: rgba(255, 162, 92, 0.09);
+  color: #f5f2ff;
+}
+
+.ln-seg.is-playing::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: #ffa25c;
+  animation: ln-glow 1.6s ease-in-out infinite;
+}
+
+@keyframes ln-glow {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.ln-seg-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  flex: none;
+  color: #d2a04a;
+}
+
+.ln-seg.is-playing .ln-seg-icon {
+  color: #ffa25c;
+}
+
+.ln-seg-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ln-seg-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.ln-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6e7191;
+  font-size: 12px;
+}
+
+/* ---------- 浅色主题适配 ---------- */
+
+html[data-theme='light'] .ln-page {
+  border-color: var(--border);
+  background: #fff;
+}
+
+html[data-theme='light'] .ln-page.is-current {
+  border-color: rgba(91, 69, 224, 0.45);
+  background: linear-gradient(160deg, rgba(91, 69, 224, 0.09), #fff 48%);
+}
+
+html[data-theme='light'] .ln-page-title,
+html[data-theme='light'] .ln-seg.is-playing {
+  color: var(--text);
+}
+
+html[data-theme='light'] .ln-seg {
+  background: rgba(28, 26, 58, 0.04);
+  color: var(--text-dim);
+}
+
+html[data-theme='light'] .ln-seg.is-playable:hover:not(:disabled) {
+  background: rgba(91, 69, 224, 0.1);
+  color: var(--text);
+}
+
+html[data-theme='light'] .ln-legacy,
+html[data-theme='light'] .ln-empty {
+  color: var(--text-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ln-scroll,
+  .ln-seg.is-playing::before {
+    animation: none;
+  }
+}
