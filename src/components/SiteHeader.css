@@ -94,6 +94,19 @@
   content: '';
 }
 
+/* 首页旁的 GitHub 入口：与导航项等高，图标 + 文字 */
+.site-nav-github {
+  gap: 6px;
+  padding: 0 10px;
+  text-decoration: none;
+}
+
+.site-nav-github-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 @media (max-width: 640px) {
   .site-header-inner {
     padding: 0 14px;
