@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import {
   cancelGeneration,
   generateCourse,
@@ -607,6 +608,13 @@ function App() {
     void startGeneration(prompt.trim())
   }
 
+  /** 首页输入框：Enter 等同点击「进入课堂」，Shift+Enter 换行，输入法组合态不提交 */
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    handleSubmit()
+  }
+
   /**
    * 断开当前 SSE 订阅；只有显式停止才通知后端取消任务。
    * 返回/刷新/关闭调用 notifyBackend=false，后台生成继续跑。
@@ -1096,6 +1104,7 @@ function App() {
             setPrecheckError('')
             cancelPrecheckTask()
           }}
+          onKeyDown={handleComposerKeyDown}
         />
 
         <div className="composer-foot">
